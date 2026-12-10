@@ -99,6 +99,7 @@ AI 摘要与多人实时合写留待后续版本。
 | `scripts/` | 构建、开发、测试、图标生成、一键打包、打包钩子 |
 | `tests/` | 单元测试与端到端验收 |
 | `build/` | 图标源文件 `icon.svg`、它的指纹 `icon.svg.sha256`，以及生成的 `icon.png`、`icon.icns`、`icon.ico` |
+| `docs/` | 产品设计文档 `design.md` |
 
 ## 许可
 
