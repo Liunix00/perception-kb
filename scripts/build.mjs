@@ -25,4 +25,7 @@ await build({
 
 await viteBuild({ root, configFile: path.join(root, 'vite.config.mts'), logLevel: 'warn' });
 
-console.log('构建完成：dist/main、dist/renderer');
+const { buildCli } = await import('./build-cli.mjs');
+await buildCli();
+
+console.log('构建完成：dist/main、dist/renderer、dist/cli');

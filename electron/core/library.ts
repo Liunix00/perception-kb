@@ -201,11 +201,15 @@ export class Library {
 
   // ---------- 打开与新建 ----------
 
-  static open(rootDir: string): Library {
+  /**
+   * 打开库。repair 为 false 时只读：加载阶段发现的修补（目录重新定位、重建空清单）
+   * 只体现在内存里，不写回磁盘。命令行入口的只读命令用这个入口。
+   */
+  static open(rootDir: string, opts: { repair?: boolean } = {}): Library {
     if (!isLibraryDir(rootDir)) throw new Error('该目录不是知识库（缺少 map.json）');
     const lib = new Library(rootDir);
     lib.load();
-    lib.applyRepairs();
+    if (opts.repair !== false) lib.applyRepairs();
     return lib;
   }
 
@@ -521,6 +525,11 @@ export class Library {
     }
 
     this.reindex();
+  }
+
+  /** 加载时发现、尚未写回磁盘的修补项。只读入口不会应用它们。 */
+  get pendingRepairs(): { rel: string; text: string }[] {
+    return this.repairs.map((r) => ({ ...r }));
   }
 
   /** 把加载时发现的问题修回磁盘（目录重新定位、重建空清单）。 */

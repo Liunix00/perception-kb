@@ -260,6 +260,10 @@ export interface SearchHit {
   path: string[];
   itemId?: string;
   inTrash: boolean;
+  /** 命中的是哪个字段。 */
+  field: 'title' | 'alias' | 'itemTitle' | 'itemPath' | 'humanSummary' | 'notes';
+  /** 命中处的原文：别名本身、资料路径，或摘要与备注里的片段。 */
+  matched: string;
 }
 
 function snippet(text: string, lowerQuery: string): string {
@@ -280,11 +284,11 @@ export function searchLibrary(index: NodeIndex, query: string, includeTrash: boo
     const inTrash = index.branch.get(n.id)?.kind === 'trash';
     if (inTrash && !includeTrash) continue;
     if (n.title.toLowerCase().includes(q)) {
-      hits.push({ kind: 'topic', nodeId: n.id, title: n.title, detail: n.kind || '', path: pathOf(n.id), inTrash });
+      hits.push({ kind: 'topic', nodeId: n.id, title: n.title, detail: n.kind || '', path: pathOf(n.id), inTrash, field: 'title', matched: n.title });
     }
     for (const a of n.aliases) {
       if (a.toLowerCase().includes(q)) {
-        hits.push({ kind: 'topic', nodeId: n.id, title: n.title, detail: '别名：' + a, path: pathOf(n.id), inTrash });
+        hits.push({ kind: 'topic', nodeId: n.id, title: n.title, detail: '别名：' + a, path: pathOf(n.id), inTrash, field: 'alias', matched: a });
       }
     }
   }
@@ -295,12 +299,26 @@ export function searchLibrary(index: NodeIndex, query: string, includeTrash: boo
     if (inTrash && !includeTrash) continue;
     for (const it of cat.items) {
       let detail = '';
-      if (it.title.toLowerCase().includes(q)) detail = it.path;
-      else if (it.path.toLowerCase().includes(q)) detail = it.path;
-      else if ((it.humanSummary ?? '').toLowerCase().includes(q)) detail = '摘要：' + snippet(it.humanSummary as string, q);
-      else if ((it.notes ?? '').toLowerCase().includes(q)) detail = '备注：' + snippet(it.notes as string, q);
-      else continue;
-      hits.push({ kind: 'item', nodeId: topicId, title: it.title, detail, path: pathOf(topicId), itemId: it.id, inTrash });
+      let field: SearchHit['field'] = 'itemTitle';
+      let matched = '';
+      if (it.title.toLowerCase().includes(q)) {
+        detail = it.path;
+        field = 'itemTitle';
+        matched = it.title;
+      } else if (it.path.toLowerCase().includes(q)) {
+        detail = it.path;
+        field = 'itemPath';
+        matched = it.path;
+      } else if ((it.humanSummary ?? '').toLowerCase().includes(q)) {
+        matched = snippet(it.humanSummary as string, q);
+        detail = '摘要：' + matched;
+        field = 'humanSummary';
+      } else if ((it.notes ?? '').toLowerCase().includes(q)) {
+        matched = snippet(it.notes as string, q);
+        detail = '备注：' + matched;
+        field = 'notes';
+      } else continue;
+      hits.push({ kind: 'item', nodeId: topicId, title: it.title, detail, path: pathOf(topicId), itemId: it.id, inTrash, field, matched });
     }
   }
 

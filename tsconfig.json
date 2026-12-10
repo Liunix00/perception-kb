@@ -25,6 +25,7 @@
   "include": [
     "electron",
     "src",
+    "cli",
     "tests",
     "vite.config.mts"
   ]

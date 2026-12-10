@@ -4,7 +4,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { ROOT } from './lib.mjs';
 import {
   T,
   Fail,
@@ -83,6 +84,77 @@ function sample(ctx, name = 'lib') {
   const dir = path.join(ctx.dir, name);
   return { dir, s: ctx.fx.buildSample(dir) };
 }
+
+// ---------- 命令行入口：与交付给研究会话的是同一个 wmind.cmd ----------
+
+const CLI_ENTRY = path.join(ROOT, 'cli', 'wmind.cmd');
+
+/** 从指定工作目录调用 wmind.cmd，返回解析后的 JSON。 */
+function wmind(args, opts = {}) {
+  const quote = (v) => '"' + String(v).replace(/"/g, '""') + '"';
+  const command = [CLI_ENTRY, ...args].map(quote).join(' ');
+  const res = spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', '"' + command + '"'], {
+    cwd: opts.cwd ?? ROOT,
+    encoding: 'buffer',
+    maxBuffer: 64 * 1024 * 1024,
+    windowsVerbatimArguments: true,
+  });
+  const text = (res.stdout ? Buffer.from(res.stdout).toString('utf8') : '').replace(/^\uFEFF/, '');
+  let payload = null;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    payload = null;
+  }
+  if (!payload) throw new Fail('命令行输出不是 JSON（' + args.join(' ') + '）：' + text.slice(0, 300));
+  return { status: res.status, ok: payload.ok === true, data: payload.data, error: payload.error };
+}
+
+function wmindOk(args, opts) {
+  const r = wmind(args, opts);
+  if (!r.ok || r.status !== 0) throw new Fail('命令行应成功（' + args.join(' ') + '）：' + JSON.stringify(r.error));
+  return r.data;
+}
+
+const A19_SUMMARY_NOTE =
+  '【是什么】一份工程笔记，说明平面标定采集时标定板姿态覆盖的要求。【解决什么】解释姿态太少为什么会让内参估计不稳定。' +
+  '【能回答什么】· 至少需要几个姿态 · 姿态怎么分布更稳。【写了什么】先给覆盖判据，再列采集清单。' +
+  '【启示与边界】覆盖足够时内参才可观；具体姿态数需现场验证；不能替代实测误差。';
+
+const A19_SUMMARY_PAPER =
+  '【是什么】张正友 2000 年提出的平面标定板相机标定方法论文。【解决什么】只用平面标定板同时估计内参、畸变和外参。' +
+  '【能回答什么】· 为什么标定板必须变换姿态 · 姿态退化时哪些参数不可观。【写了什么】单应约束与闭式解、退化讨论与最大似然优化。' +
+  '【启示与边界】姿态覆盖决定内参可观性；产线精度需自行验证；不能支持任意姿态下焦距都稳定。';
+
+const A19_GUIDE = [
+  '# 导读与结论',
+  '',
+  '## 一句话结论',
+  '平面标定要靠足够的标定板姿态覆盖，内参才可观。',
+  '',
+  '## 主题地图',
+  '- 导读与结论：先读这一份。',
+  '- 姿态覆盖说明：讲采集姿态要求。',
+  '- A Flexible New Technique for Camera Calibration：原始论文。',
+  '',
+  '## 核心结论',
+  '- C1 姿态覆盖决定内参可观性。原文定位：论文 §3.2。证据状态：来源支持。',
+  '',
+  '## 判别与边界',
+  '- 成立条件：标定板姿态充分且不退化。',
+  '- 不适用：只有单一姿态的采集。',
+  '',
+  '## 开放问题与下一步',
+  '- 现场需要多少姿态才稳定？下一步：按覆盖清单试拍一组。',
+  '',
+  '## 来源清单',
+  '- 姿态覆盖说明，WMIND 端到端验收，2026。',
+  '- A Flexible New Technique for Camera Calibration，Zhang，2000，https://doi.org/10.1109/34.888718',
+  '',
+  '## 生成信息',
+  'AI 作者：MiniMax 研究会话（端到端验收）。生成日期：2026-12-10。批次 ID：e2e-a19-b1。',
+  '',
+].join('\n');
 
 function hasGit() {
   try {
@@ -1070,6 +1142,182 @@ export const scenarios = [
       await page.fill(card + ' [data-testid="external-path-edit"]', moved);
       await page.keyboard.press('Enter');
       await page.waitForSelector(card + ' [data-testid="chip-missing"]', { state: 'detached' });
+    },
+  },
+
+  {
+    id: 'A19',
+    title: '命令行写过的库与界面互相兼容：常用编辑、导读、外链、关系与整笔撤销',
+    async run(ctx) {
+      if (!fs.existsSync(path.join(ROOT, 'dist', 'cli', 'wmind.cjs'))) {
+        execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'build-cli.mjs')], { cwd: ROOT, stdio: 'inherit' });
+      }
+      const { dir, s } = sample(ctx, 'lib');
+
+      // (1) 界面先走一遍常用编辑：新建主题、回收一个分支
+      const e1 = await ctx.launch(dir);
+      await clickNode(e1.page, s.ids.mono);
+      await e1.page.keyboard.press('Tab');
+      await typeDraft(e1.page, '界面新建的主题');
+      await waitCreated(e1.page, dir, '界面新建的主题');
+      await clickNode(e1.page, s.ids.small);
+      await e1.page.keyboard.press('Delete');
+      await waitFor(() => s.node('small').placement.kind === 'trash', '回收一个分支');
+      await ctx.close(e1);
+
+      // (2) 桌面端关闭后，用命令行整批写入；ID 与 revision 都取自命令行
+      const work = path.join(ctx.dir, 'work');
+      const drafts = path.join(work, 'drafts');
+      const other = path.join(ctx.dir, '另一个 工作目录');
+      fs.mkdirSync(drafts, { recursive: true });
+      fs.mkdirSync(other, { recursive: true });
+      const status = wmindOk(['status', '--library', dir, '--json'], { cwd: other });
+      const calHit = wmindOk(['search', '--query', 'Calibration', '--library', dir, '--json'], { cwd: other }).hits.find(
+        (h) => h.kind === 'topic' && h.title.startsWith('Calibration'),
+      );
+      ok(calHit, '命令行能找到 Calibration 方向');
+      const zhangHit = wmindOk(['search', '--query', '张正友标定', '--library', dir, '--json'], { cwd: other }).hits.find(
+        (h) => h.kind === 'topic' && h.title === '张正友标定',
+      );
+      ok(zhangHit, '命令行能找到张正友标定');
+      const batchId = 'e2e-a19-b1';
+      fs.writeFileSync(path.join(drafts, '00-导读与结论.md'), A19_GUIDE, 'utf8');
+      fs.writeFileSync(path.join(drafts, '姿态覆盖说明.md'), '# 姿态覆盖说明\n\n标定板姿态越多，约束越充分。\n', 'utf8');
+      const batchFile = path.join(work, 'batch.json');
+      fs.writeFileSync(
+        batchFile,
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            batchId,
+            libraryId: status.libraryId,
+            baseRevision: status.revision,
+            taskId: 'e2e-a19',
+            operations: [
+              {
+                op: 'topic.create',
+                ref: 'answer-topic',
+                parent: { id: calHit.id },
+                title: '命令行写入的主题',
+                storageType: 'folder',
+                kind: '问题',
+              },
+              {
+                op: 'resource.addFile',
+                ref: 'guide',
+                topic: { ref: 'answer-topic' },
+                sourcePath: 'drafts/00-导读与结论.md',
+                title: '导读与结论',
+              },
+              {
+                op: 'resource.addFile',
+                ref: 'note',
+                topic: { ref: 'answer-topic' },
+                sourcePath: 'drafts/姿态覆盖说明.md',
+                title: '姿态覆盖说明',
+                aiSummary: A19_SUMMARY_NOTE,
+              },
+              {
+                op: 'resource.addExternal',
+                ref: 'paper',
+                topic: { ref: 'answer-topic' },
+                url: 'https://doi.org/10.1109/34.888718',
+                title: 'A Flexible New Technique for Camera Calibration',
+                aiSummary: A19_SUMMARY_PAPER,
+              },
+              {
+                op: 'link.add',
+                from: { ref: 'answer-topic' },
+                to: { id: zhangHit.id },
+                type: 'requires',
+                evidence: { ref: 'paper' },
+                locator: '论文 §3.2',
+                note: '需要先理解平面标定约束。',
+              },
+            ],
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+      const preview = wmindOk(['batch', 'preview', '--file', batchFile, '--library', dir, '--json'], { cwd: other });
+      const receipt = wmindOk(
+        ['batch', 'apply', '--file', batchFile, '--preview-token', preview.previewToken, '--library', dir, '--json'],
+        { cwd: other },
+      );
+      eq(receipt.status, 'applied', '命令行整批写入');
+      const topicId = receipt.refs['answer-topic'];
+      const newFolder = path.join(dir, ctx.fx.readNode(dir, topicId).folder);
+
+      // (3) 界面打开命令行写过的库
+      const e2 = await ctx.launch(dir);
+      const page = e2.page;
+      const healthClass = await page.getAttribute(T('btn-health'), 'class');
+      ok(!String(healthClass).includes('warn'), '库体检没有报告问题');
+
+      await searchGo(page, '命令行写入的主题');
+      eq(await topicTitle(page), '命令行写入的主题', '界面能打开命令行新建的主题');
+      const cat = ctx.fx.readCatalog(dir, topicId);
+      eq(cat.items.length, 3, '清单里有导读、文件与外链');
+
+      const guide = cat.items.find((i) => i.path === '00-导读与结论.md');
+      await page.click(itemCard(guide.id) + ' [data-testid="item-title"]');
+      await page.waitForSelector(T('preview-text'));
+      includes(await page.textContent(T('preview-text')), '一句话结论', '界面能打开导读与结论');
+      await page.click(T('preview-close'));
+
+      const ext = cat.items.find((i) => i.kind === 'external');
+      await page.click(itemCard(ext.id) + ' [data-testid="item-title"]');
+      await page.waitForSelector(T('preview-pane'));
+      includes(await page.textContent(T('preview-pane')), 'https://doi.org/10.1109/34.888718', '界面能查看外链');
+      await page.click(T('preview-close'));
+
+      const note = cat.items.find((i) => i.title === '姿态覆盖说明');
+      includes(await page.textContent(itemCard(note.id)), '【是什么】', '界面显示 AI 摘要');
+      ok(await page.$(itemCard(note.id) + ' [data-testid="chip-todo"]'), '人工摘要为空时标为待写');
+      eq(await page.inputValue(itemCard(note.id) + ' [data-testid="item-summary"]'), '', '人工摘要为空');
+
+      const rows = await page.$$eval(T('link-row'), (els) => els.map((el) => el.textContent));
+      ok(
+        rows.some((t) => t.includes('先修') && t.includes('张正友标定') && t.includes('依据') && t.includes('论文 §3.2')),
+        '界面显示带依据的关系',
+      );
+
+      // 原有资料与回收站照常
+      await searchGo(page, '张正友标定');
+      const paper = ctx.fx.readCatalog(dir, s.ids.zhang).items.find((i) => i.path === '标定论文.pdf');
+      await page.click(itemCard(paper.id) + ' [data-testid="item-title"]');
+      await pdfReady(page);
+      await page.click(T('preview-close'));
+      await openTrash(page);
+      await page.waitForSelector(trashBlock(s.ids.small));
+      await closeTrash(page);
+
+      // (4) 撤销：命令行整批写入在界面里是一笔
+      includes(await page.getAttribute(T('btn-undo'), 'title'), 'CLI 批次', '撤销按钮指向命令行那一批');
+      await page.click(T('btn-undo'));
+      await waitFor(() => !fs.existsSync(path.join(dir, 'nodes', topicId + '.json')), '一次撤销退回整批命令行写入');
+      ok(!fs.existsSync(newFolder), '命令行建的目录已退回');
+      await waitFor(async () => !(await canvasNodes(page)).some((n) => n.id === topicId), '画布上不再有命令行建的主题');
+
+      // 再撤销一次：退回界面自己回收的分支
+      await page.click(T('btn-undo'));
+      await waitFor(() => s.node('small').placement.kind === 'child', '撤销回收');
+
+      // 命令行能认出界面做的撤销
+      const undone = wmindOk(['batch', 'get', '--id', batchId, '--library', dir, '--json'], { cwd: other });
+      eq(undone.effectiveStatus, 'undone', '命令行认出界面撤销');
+      eq(undone.diagnosis.code, 'undone-outside-cli', '诊断说明不是命令行撤的');
+
+      // 重做两次：先恢复回收，再恢复命令行那一批
+      await page.click(T('btn-redo'));
+      await waitFor(() => s.node('small').placement.kind === 'trash', '重做回收');
+      await page.click(T('btn-redo'));
+      await waitFor(() => fs.existsSync(path.join(dir, 'nodes', topicId + '.json')), '重做恢复命令行那一批');
+      const redone = wmindOk(['batch', 'get', '--id', batchId, '--library', dir, '--json'], { cwd: other });
+      eq(redone.effectiveStatus, 'applied', '重做后命令行认出已应用');
+      eq(redone.operationId, receipt.operationId, '仍是同一笔操作');
     },
   },
 ];

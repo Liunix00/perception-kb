@@ -1,6 +1,9 @@
 # 源码统一用 LF，避免在 Windows 上检出后出现 CRLF。
 * text=auto eol=lf
 
+# Windows 批处理入口必须保留 CRLF，否则 cmd.exe 会解析错乱
+*.cmd text eol=crlf
+
 # 二进制产物
 *.png binary
 *.ico binary

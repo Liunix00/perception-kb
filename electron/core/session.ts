@@ -205,6 +205,35 @@ export class Session extends EventEmitter {
     return plan.result;
   }
 
+  /**
+   * 提交一份已经规划好的计划（命令行入口用）：与界面操作走同一套日志、落盘与回滚。
+   * 调用方负责先确认库可写、没有待恢复事务。
+   */
+  commitPlan(plan: Plan): unknown {
+    return this.commit(plan);
+  }
+
+  /**
+   * 撤销指定的一条记录（命令行入口用）：调用方已确认它是当前可撤销的记录，
+   * 且相关文件与值没有被后续改动。
+   */
+  undoEntry(entry: OpEntry): void {
+    const lib = this.requireLib();
+    const journal = this.journal as Journal;
+    journal.setPending(entry, 'backward');
+    try {
+      this.applyBackward(entry);
+    } catch (err) {
+      journal.clearPending();
+      lib.reloadFromDisk();
+      throw err;
+    }
+    journal.moveTop('undo', entry);
+    lib.applyWrites(entry.writes, 'backward');
+    lib.scanPaths([...entry.created, ...entry.createdDirs]);
+    this.emitChanged('undo');
+  }
+
   private revertWrite(w: FileWrite): void {
     const abs = this.requireLib().abs(w.path);
     if (readText(abs) !== w.after) return;
