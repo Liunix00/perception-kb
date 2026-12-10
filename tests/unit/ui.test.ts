@@ -22,6 +22,7 @@ function snapshotOf(nodes: NodeRecord[], extra: Partial<Snapshot> = {}): Snapsho
     rootNodeId: 'root',
     nodes,
     catalogs: {},
+    unregistered: {},
     trash: [],
     itemStatus: {},
     problems: [],
@@ -140,7 +141,7 @@ test('索引：默认折叠只收起视图深度 ≥ 2 且有下级的主题', (
   assert.deepEqual(defaultCollapsed(index, 'a1'), []);
 });
 
-test('索引：资料计数区分待写摘要与需处理', () => {
+test('索引：资料计数区分待写摘要、需处理与未登记', () => {
   const catalogs: Record<string, CatalogDoc> = {
     a1x: {
       formatVersion: 1,
@@ -150,10 +151,19 @@ test('索引：资料计数区分待写摘要与需处理', () => {
         { id: 'r2', kind: 'project', title: '演示工程', path: 'demo', humanSummary: '   ', aiSummary: null, notes: null },
       ],
     },
+    b: { formatVersion: 1, topicId: 'b', items: [] },
   };
-  const index = buildIndex(snapshotOf(tree(), { catalogs, itemStatus: { r2: { exists: false, changed: false } } }));
-  assert.deepEqual(index.topicItems.get('a1x'), { total: 2, missingSummary: 1, issues: 1 });
+  const unregistered = {
+    a1x: [
+      { path: '新论文.pdf', kind: 'file' as const, title: '新论文', isDirectory: false, resolvedPath: '/tmp/lib/topics/a1x__张正友标定/新论文.pdf' },
+      { path: 'demo2', kind: 'folder' as const, title: 'demo2', isDirectory: true, resolvedPath: '/tmp/lib/topics/a1x__张正友标定/demo2' },
+    ],
+  };
+  const index = buildIndex(snapshotOf(tree(), { catalogs, itemStatus: { r2: { exists: false } }, unregistered }));
+  assert.deepEqual(index.topicItems.get('a1x'), { total: 2, missingSummary: 1, issues: 1, unregistered: 2 });
   assert.equal(index.itemOwner.get('r1'), 'a1x');
+  // 没有未登记条目的主题计数为 0
+  assert.deepEqual(index.topicItems.get('b'), { total: 0, missingSummary: 0, issues: 0, unregistered: 0 });
 });
 
 test('搜索：中英文名称、别名与资料名；默认不含回收站', () => {

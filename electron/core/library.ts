@@ -18,11 +18,11 @@ import {
   type ResourceKind,
   type Snapshot,
   type TrashManifest,
+  type UnregisteredEntry,
 } from './types';
 import {
   canonicalJson,
   exists,
-  fingerprintFile,
   isDirectory,
   isIgnoredName,
   isTempName,
@@ -32,7 +32,6 @@ import {
   statSafe,
   writeFileAtomic,
   writeJsonAtomic,
-  type FingerprintCacheEntry,
 } from './fsutil';
 import { fromPosix, isInside, isSafeRelPath, parseFolderName, stripExtension, toPosix } from './paths';
 import { newLibraryId, newNodeId, newResourceId } from './ids';
@@ -159,8 +158,8 @@ function normalizeManifest(value: TrashManifest): TrashManifest {
 }
 
 export interface ScanResult {
-  newItems: ResourceItem[];
-  kindChanges: { id: string; kind: ResourceKind }[];
+  /** 主题目录里尚未登记的条目（派生，不写盘）。 */
+  unregistered: UnregisteredEntry[];
   signature: string;
 }
 
@@ -178,7 +177,8 @@ export class Library {
   readonly children = new Map<string, string[]>();
   readonly itemStatus = new Map<string, ItemStatus>();
   readonly itemIndex = new Map<string, { topicId: string; item: ResourceItem }>();
-  readonly fpCache = new Map<string, FingerprintCacheEntry>();
+  /** 主题 ID → 目录里尚未登记的条目。 */
+  readonly unregistered = new Map<string, UnregisteredEntry[]>();
   readonly topicSignatures = new Map<string, string>();
   blocked = new Set<string>();
   readOnly = false;
@@ -284,6 +284,8 @@ export class Library {
     this.itemExtras.clear();
     this.manifestExtras.clear();
     this.topicSignatures.clear();
+    this.unregistered.clear();
+    this.itemStatus.clear();
     this.blocked.clear();
     this.diskBlocked = new Set();
     this.diskProblems = [];
@@ -535,7 +537,7 @@ export class Library {
     const prevSignature = this.scanSignature;
     this.load();
     this.applyRepairs();
-    this.scanAll({ register: false });
+    this.scanAll();
     return prevRevision !== this.revision || prevSignature !== this.scanSignature;
   }
 
@@ -870,9 +872,6 @@ export class Library {
       aiSummary: null,
       notes: null,
     };
-    if (kind === 'file' && st && st.isFile()) {
-      item.fingerprint = fingerprintFile(fileAbs, st, this.fpCache, toPosix(path.relative(this.rootDir, fileAbs)));
-    }
     if (isDir) this.applyProjectDefaults(item, fileAbs);
     return item;
   }
@@ -888,48 +887,49 @@ export class Library {
     if (item.kind === 'reference') {
       const origin = item.targetResourceId ? this.itemIndex.get(item.targetResourceId) : undefined;
       if (!origin || origin.item.kind === 'reference' || origin.item.kind === 'external') {
-        return { exists: false, changed: false, origin: null };
+        return { exists: false, origin: null };
       }
       const st = this.computeStatus(origin.topicId, origin.item);
       return { ...st, origin: { topicId: origin.topicId, itemId: origin.item.id } };
     }
     if (item.kind === 'external') {
-      if (/^https?:\/\//i.test(item.path)) return { exists: true, changed: false, resolvedPath: item.path };
-      return { exists: exists(item.path), changed: false, resolvedPath: item.path };
+      if (/^https?:\/\//i.test(item.path)) return { exists: true, resolvedPath: item.path };
+      return { exists: exists(item.path), resolvedPath: item.path };
     }
     const node = this.nodes.get(topicId);
-    if (!node || !node.folder) return { exists: false, changed: false };
+    if (!node || !node.folder) return { exists: false };
     const fileAbs = path.join(this.abs(node.folder), fromPosix(item.path));
     const st = statSafe(fileAbs);
-    if (!st) return { exists: false, changed: false };
-    const status: ItemStatus = {
+    if (!st) return { exists: false };
+    return {
       exists: true,
-      changed: false,
       isDirectory: st.isDirectory(),
       size: st.size,
       mtime: st.mtimeMs,
       resolvedPath: fileAbs,
     };
-    if (st.isFile()) {
-      const fp = fingerprintFile(fileAbs, st, this.fpCache, toPosix(path.relative(this.rootDir, fileAbs)));
-      status.changed = !!item.fingerprint && item.fingerprint !== fp;
-    }
-    return status;
   }
 
-  /** 核对一个主题的实际目录；register 为真时登记新出现的文件。 */
-  scanTopic(topicId: string, opts: { register: boolean }): ScanResult {
+  /**
+   * 核对一个主题的实际目录：更新条目状态，并列出目录里尚未登记的条目。
+   * 只认名称和类型，不比对内容，也不写清单。
+   */
+  scanTopic(topicId: string): ScanResult {
     const node = this.nodes.get(topicId);
     const cat = this.catalogs.get(topicId);
-    const out: ScanResult = { newItems: [], kindChanges: [], signature: '' };
-    if (!node || !cat || node.storageType !== 'folder' || !node.folder) return out;
+    const out: ScanResult = { unregistered: [], signature: '' };
+    if (!node || !cat || node.storageType !== 'folder' || !node.folder) {
+      this.unregistered.delete(topicId);
+      this.topicSignatures.delete(topicId);
+      return out;
+    }
     const dirAbs = this.abs(node.folder);
     const dirOk = isDirectory(dirAbs);
     const entries = dirOk ? listDirSafe(dirAbs).filter((e) => !isIgnoredName(e.name)) : [];
     const sig = crypto.createHash('sha1');
     for (const e of [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const st = statSafe(path.join(dirAbs, e.name));
-      sig.update(e.name + '\u0000' + (st ? (st.isDirectory() ? 'd' : 'f') + st.size + ':' + st.mtimeMs : '?') + '\u0001');
+      sig.update(e.name + '\u0000' + (st ? (st.isDirectory() ? 'd' : 'f') : '?') + '\u0001');
     }
     out.signature = sig.digest('hex');
     this.topicSignatures.set(topicId, out.signature);
@@ -937,42 +937,36 @@ export class Library {
     const registered = new Set<string>();
     for (const it of cat.items) {
       this.itemStatus.set(it.id, this.computeStatus(topicId, it));
-      if (it.kind === 'file' || it.kind === 'project' || it.kind === 'folder') {
-        registered.add(it.path);
-        if (!opts.register) continue;
-        const st = dirOk ? statSafe(path.join(dirAbs, fromPosix(it.path))) : null;
-        if (!st) continue;
-        let want: ResourceKind = it.kind;
-        if (st.isFile()) want = 'file';
-        else if (it.kind === 'file') want = looksLikeProject(path.join(dirAbs, fromPosix(it.path))) ? 'project' : 'folder';
-        if (want !== it.kind) out.kindChanges.push({ id: it.id, kind: want });
-      }
+      if (it.kind === 'file' || it.kind === 'project' || it.kind === 'folder') registered.add(it.path);
     }
-    if (opts.register && dirOk) {
-      const taken = this.resourceIds();
+    if (dirOk) {
       for (const e of entries) {
         if (registered.has(e.name)) continue;
-        const item = this.makeItem(dirAbs, e.name, taken);
-        taken.add(item.id);
-        out.newItems.push(item);
+        const abs = path.join(dirAbs, e.name);
+        const st = statSafe(abs);
+        const isDir = !!st && st.isDirectory();
+        out.unregistered.push({
+          path: e.name,
+          kind: isDir ? (looksLikeProject(abs) ? 'project' : 'folder') : 'file',
+          title: isDir ? e.name : stripExtension(e.name),
+          isDirectory: isDir,
+          size: st?.size,
+          mtime: st?.mtimeMs,
+          resolvedPath: abs,
+        });
       }
     }
+    this.unregistered.set(topicId, out.unregistered);
     return out;
   }
 
-  /** 核对全部主题，返回需要登记的新资料。 */
-  scanAll(opts: { register: boolean }): { topicId: string; items: ResourceItem[]; kindChanges: { id: string; kind: ResourceKind }[] }[] {
-    const found: { topicId: string; items: ResourceItem[]; kindChanges: { id: string; kind: ResourceKind }[] }[] = [];
+  /** 核对全部主题。扫描只读，不写任何文件。 */
+  scanAll(): void {
     this.topicSignatures.clear();
+    this.unregistered.clear();
     const ids = [...this.catalogs.keys()].sort();
-    for (const topicId of ids) {
-      const res = this.scanTopic(topicId, opts);
-      if (res.newItems.length || res.kindChanges.length) {
-        found.push({ topicId, items: res.newItems, kindChanges: res.kindChanges });
-      }
-    }
+    for (const topicId of ids) this.scanTopic(topicId);
     this.refreshScanSignature();
-    return found;
   }
 
   /** 汇总各主题目录的现状，用于判断外部是否有变化。 */
@@ -984,27 +978,20 @@ export class Library {
     this.scanSignature = sig.digest('hex');
   }
 
-  /** 文件缺失时，按同名或相同内容在库内找候选位置。 */
+  /** 文件缺失时，按同名在库内找候选位置。只认名称，不比对内容。 */
   findCandidates(topicId: string, itemId: string): string[] {
     const loc = this.itemIndex.get(itemId);
     const node = this.nodes.get(topicId);
     if (!loc || !node || !node.folder) return [];
     const ownDir = node.folder.slice(TOPICS_DIR.length + 1);
     const base = path.posix.basename(loc.item.path).toLowerCase();
-    const cached = this.fpCache.get(node.folder + '/' + loc.item.path);
     const topicsAbs = path.join(this.rootDir, TOPICS_DIR);
     const results: string[] = [];
     for (const d of listDirSafe(topicsAbs)) {
       if (!d.isDirectory() || d.name === ownDir || isTempName(d.name)) continue;
       for (const f of listDirSafe(path.join(topicsAbs, d.name))) {
-        if (!f.isFile() || isIgnoredName(f.name)) continue;
-        const rel = TOPICS_DIR + '/' + d.name + '/' + f.name;
-        if (f.name.toLowerCase() === base) {
-          results.push(rel);
-        } else if (cached) {
-          const st = statSafe(path.join(topicsAbs, d.name, f.name));
-          if (st && fingerprintFile(path.join(topicsAbs, d.name, f.name), st) === cached.fp) results.push(rel);
-        }
+        if (isIgnoredName(f.name) || f.name.toLowerCase() !== base) continue;
+        results.push(TOPICS_DIR + '/' + d.name + '/' + f.name);
         if (results.length >= 20) return results;
       }
     }
@@ -1030,7 +1017,7 @@ export class Library {
       }
     }
     this.reindex();
-    for (const topicId of touched) this.scanTopic(topicId, { register: false });
+    for (const topicId of touched) this.scanTopic(topicId);
     this.refreshScanSignature();
     return [...touched];
   }
@@ -1043,7 +1030,7 @@ export class Library {
         if (n.folder && (rel === n.folder || rel.startsWith(n.folder + '/'))) touched.add(n.id);
       }
     }
-    for (const id of touched) this.scanTopic(id, { register: false });
+    for (const id of touched) this.scanTopic(id);
     if (touched.size) this.refreshScanSignature();
   }
 
@@ -1179,12 +1166,15 @@ export class Library {
     for (const [topicId, cat] of this.catalogs) catalogs[topicId] = cat;
     const itemStatus: Record<string, ItemStatus> = {};
     for (const [id, st] of this.itemStatus) itemStatus[id] = st;
+    const unregistered: Record<string, UnregisteredEntry[]> = {};
+    for (const [topicId, list] of this.unregistered) if (list.length) unregistered[topicId] = list;
     return {
       rootDir: this.rootDir,
       libraryId: this.map.libraryId,
       rootNodeId: this.map.rootNodeId,
       nodes: [...this.nodes.values()],
       catalogs,
+      unregistered,
       trash: [...this.trash.values()],
       itemStatus,
       problems: this.problems,

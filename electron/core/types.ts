@@ -86,7 +86,7 @@ export interface ResourceItem {
   aiSummary: string | null;
   notes: string | null;
   source?: ResourceSource | null;
-  /** 用户最近一次核对过的内容指纹；与当前文件不一致时提示复核。 */
+  /** 旧版本留下的内容指纹；现在不再维护，也不用于判断内容是否变化。 */
   fingerprint?: string | null;
   /** reference：指向的原始资料 ID。 */
   targetResourceId?: string | null;
@@ -99,6 +99,19 @@ export interface CatalogDoc {
   formatVersion: number;
   topicId: string;
   items: ResourceItem[];
+}
+
+/** 主题目录里尚未登记的条目。派生自磁盘，不写入清单。 */
+export interface UnregisteredEntry {
+  /** 相对所属主题目录的顶层条目名。 */
+  path: string;
+  kind: 'file' | 'project' | 'folder';
+  title: string;
+  isDirectory: boolean;
+  size?: number;
+  mtime?: number;
+  /** 绝对路径。 */
+  resolvedPath: string;
 }
 
 export interface TrashManifest {
@@ -148,11 +161,9 @@ export interface Problem {
   candidates?: ProblemCandidate[];
 }
 
-/** 资料条目在磁盘上的实际状态（不写入清单）。 */
+/** 资料条目在磁盘上的实际状态（不写入清单）。只认名称与类型，不比对内容。 */
 export interface ItemStatus {
   exists: boolean;
-  /** 实际内容与已核对版本不同。 */
-  changed: boolean;
   isDirectory?: boolean;
   size?: number;
   mtime?: number;
@@ -180,6 +191,8 @@ export interface Snapshot {
   rootNodeId: string;
   nodes: NodeRecord[];
   catalogs: Record<string, CatalogDoc>;
+  /** 各主题目录里尚未登记的条目（派生，不写盘）。 */
+  unregistered: Record<string, UnregisteredEntry[]>;
   trash: TrashManifest[];
   itemStatus: Record<string, ItemStatus>;
   problems: Problem[];

@@ -28,6 +28,8 @@ interface FreeCache {
 const THRESHOLD = 5;
 const EDGE = 46;
 const EDGE_SPEED = 13;
+/** 指针要在边缘带里连续停留这么多帧才开始自动平移：路过边缘时画布不在指针底下跳动。 */
+const EDGE_DWELL_FRAMES = 10;
 const HOVER_EXPAND_MS = 650;
 
 let pending: Pending | null = null;
@@ -35,6 +37,8 @@ let lastClient = { x: 0, y: 0 };
 let raf = 0;
 let hover: { nodeId: string; since: number } | null = null;
 let freeCache: FreeCache | null = null;
+/** 指针连续处在边缘带内的帧数。 */
+let edgeFrames = 0;
 
 function canvasRect(): DOMRect | null {
   const el = document.querySelector('[data-canvas]');
@@ -63,6 +67,7 @@ function beginDrag(source: DragSource, clientX: number, clientY: number): void {
     folderCount,
   };
   lastClient = { x: clientX, y: clientY };
+  edgeFrames = 0;
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
   window.addEventListener('pointercancel', onCancel);
@@ -80,6 +85,7 @@ function cleanup(): void {
   raf = 0;
   hover = null;
   freeCache = null;
+  edgeFrames = 0;
   document.body.classList.remove('dragging');
 }
 
@@ -218,9 +224,15 @@ function tick(): void {
     if (lastClient.y >= rect.top && lastClient.y < rect.top + EDGE) dy = -1;
     else if (lastClient.y <= rect.bottom && lastClient.y > rect.bottom - EDGE) dy = 1;
     if (dx || dy) {
-      const now = useKb.getState();
-      now.setPan({ x: now.pan.x - dx * EDGE_SPEED, y: now.pan.y - dy * EDGE_SPEED });
-      updateDrop();
+      // 指针只是路过边缘带（例如从回收站拖进画布）时不平移，停稳之后才开始。
+      edgeFrames += 1;
+      if (edgeFrames > EDGE_DWELL_FRAMES) {
+        const now = useKb.getState();
+        now.setPan({ x: now.pan.x - dx * EDGE_SPEED, y: now.pan.y - dy * EDGE_SPEED });
+        updateDrop();
+      }
+    } else {
+      edgeFrames = 0;
     }
   }
   raf = requestAnimationFrame(tick);

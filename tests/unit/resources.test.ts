@@ -1,9 +1,9 @@
-
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Session } from '../../electron/core/session';
+import type { ResourceItem } from '../../electron/core/types';
 import { ROOT, byTitle, closeAll, newLibrary, put, readJson, titles, track } from './helpers';
 
 after(() => closeAll());
@@ -19,7 +19,20 @@ function addFolderTopic(session: Session, title: string, parentTitle = 'Calibrat
   return (session.addNode({ parentId: parent.id, title, storageType: 'folder' }) as any).node;
 }
 
-test('A05 外部加入的文件重开后各登记一次；项目占一行并可展开', () => {
+/** 写完人工摘要后确认登记，返回清单里的条目。 */
+function register(session: Session, topicId: string, name: string, summary = '人工摘要'): ResourceItem {
+  const res = session.registerItem(topicId, { path: name, humanSummary: summary }) as { itemId?: string } | null;
+  const item = session.lib!.catalogs.get(topicId)!.items.find((i) => i.id === res?.itemId);
+  if (!item) throw new Error('登记后找不到条目：' + name);
+  return item;
+}
+
+/** 主题目录里尚未登记的条目名。 */
+function unregisteredNames(session: Session, topicId: string): string[] {
+  return (session.lib!.unregistered.get(topicId) ?? []).map((e) => e.path).sort();
+}
+
+test('A05 目录里的文件不自动登记：先出现在“未登记”，写完人工摘要确认后才进清单', () => {
   const { session, dir } = newLibrary();
   const topic = addFolderTopic(session, '张正友标定');
   const folder = folderOf(session, dir, topic.id);
@@ -33,60 +46,72 @@ test('A05 外部加入的文件重开后各登记一次；项目占一行并可�
   const s2 = track(new Session());
   s2.open(dir);
   const cat = () => s2.lib!.catalogs.get(topic.id)!;
-  assert.equal(cat().items.length, 3);
-  const ids = cat().items.map((i) => i.id);
+  // 目录里有、清单里没有：只派生“未登记”，不写盘
+  assert.equal(cat().items.length, 0);
+  assert.deepEqual(unregisteredNames(s2, topic.id), ['calibration-demo', '标定论文.pdf', '角点抖动.mp4'].sort());
+  assert.equal(readJson(path.join(folder, 'catalog.json')).items.length, 0);
+  // 反复刷新也不会登记
   s2.refresh();
   s2.refresh();
-  assert.equal(cat().items.length, 3);
-  assert.deepEqual(cat().items.map((i) => i.id), ids);
+  assert.equal(cat().items.length, 0);
+  assert.equal(unregisteredNames(s2, topic.id).length, 3);
 
-  const paper = cat().items.find((i) => i.path === '标定论文.pdf')!;
+  // 没写人工摘要不能登记；清单文件与不存在的文件也不能登记
+  assert.throws(() => s2.registerItem(topic.id, { path: '标定论文.pdf', humanSummary: '   ' }), /人工摘要/);
+  assert.throws(() => s2.registerItem(topic.id, { path: 'catalog.json', humanSummary: 'x' }), /清单|系统文件/);
+  assert.throws(() => s2.registerItem(topic.id, { path: '不存在.pdf', humanSummary: 'x' }), /已经没有这个文件/);
+  assert.equal(cat().items.length, 0);
+
+  const paper = register(s2, topic.id, '标定论文.pdf', '用不同姿态的平面标定板估计相机参数。');
   assert.equal(paper.kind, 'file');
   assert.equal(paper.title, '标定论文');
-  const proj = cat().items.find((i) => i.path === 'calibration-demo')!;
+  assert.equal(paper.humanSummary, '用不同姿态的平面标定板估计相机参数。');
+  const proj = register(s2, topic.id, 'calibration-demo', '演示工程');
   assert.equal(proj.kind, 'project');
   assert.equal(proj.entryPoint, 'README.md');
+  assert.equal(cat().items.length, 2);
+  assert.deepEqual(unregisteredNames(s2, topic.id), ['角点抖动.mp4']);
+  assert.equal(readJson(path.join(folder, 'catalog.json')).items.length, 2);
+  assert.throws(() => s2.registerItem(topic.id, { path: '标定论文.pdf', humanSummary: 'x' }), /已经登记/);
+
   const tree = s2.listTree(topic.id, proj.id);
   assert.deepEqual(tree.entries.map((e) => e.name), ['src', 'README.md']);
   const sub = s2.listTree(topic.id, proj.id, 'src');
   assert.deepEqual(sub.entries.map((e) => e.name), ['main.py']);
   assert.throws(() => s2.listTree(topic.id, proj.id, '../../'), /越出/);
   for (const it of cat().items) {
-    assert.equal(it.humanSummary, null);
     assert.equal(it.aiSummary, null);
     assert.equal(s2.lib!.itemStatus.get(it.id)!.exists, true);
   }
-  assert.equal(readJson(path.join(folder, 'catalog.json')).items.length, 3);
 
-  // 通过 App 作为项目导入一套源码
+  // 通过 App 复制一套源码：只复制，不登记
   const outside = path.join(ROOT, 'tests/.tmp/outside-demo');
   fs.rmSync(outside, { recursive: true, force: true });
   put(path.join(outside, 'README.md'), '# outside');
   put(path.join(outside, 'run.py'), 'print(2)');
   put(path.join(outside, 'node_modules', 'x', 'index.js'), 'x');
-  const res = s2.addResources(topic.id, { paths: [outside], asProject: true });
-  assert.equal(res.added.length, 1);
-  assert.equal(res.added[0].kind, 'project');
+  const res = s2.addResources(topic.id, { paths: [outside] });
+  assert.deepEqual(res.added, ['outside-demo']);
   assert.deepEqual(res.skippedHeavy, ['node_modules']);
-  assert.equal(cat().items.length, 4);
+  assert.equal(cat().items.length, 2);
+  assert.ok(unregisteredNames(s2, topic.id).includes('outside-demo'));
   assert.ok(fs.existsSync(path.join(outside, 'README.md')));
   assert.ok(fs.existsSync(path.join(folder, 'outside-demo', 'run.py')));
   assert.ok(!fs.existsSync(path.join(folder, 'outside-demo', 'node_modules')));
-  // 撤销导入：复制进来的工程被移除，来源仍在
+  // 撤销复制：复制进来的工程被移除，来源仍在
   s2.undo();
-  assert.equal(cat().items.length, 3);
+  assert.equal(cat().items.length, 2);
   assert.ok(!fs.existsSync(path.join(folder, 'outside-demo')));
   assert.ok(fs.existsSync(path.join(outside, 'run.py')));
 });
 
-test('A06 人工摘要与备注跨重启保留；替换新版后提示复核', () => {
+test('A06 人工摘要与备注跨重启保留；替换文件内容不算变化', () => {
   const { session, dir } = newLibrary();
   const topic = addFolderTopic(session, '张正友标定');
   const folder = folderOf(session, dir, topic.id);
   put(path.join(folder, '标定论文.pdf'), 'old-version');
   session.refresh();
-  const item = session.lib!.catalogs.get(topic.id)!.items[0];
-  session.updateItem(topic.id, item.id, { humanSummary: '用不同姿态的平面标定板估计相机参数。' });
+  const item = register(session, topic.id, '标定论文.pdf', '用不同姿态的平面标定板估计相机参数。');
   session.updateItem(topic.id, item.id, { source: { url: 'https://doi.org/10.1109/34.888718', locator: '第 3 节' } });
   session.updateItem(topic.id, item.id, { notes: '   ' });
   session.close();
@@ -98,24 +123,28 @@ test('A06 人工摘要与备注跨重启保留；替换新版后提示复核', (
   assert.equal(it.notes, null);
   assert.equal(it.aiSummary, null);
   assert.equal(it.source?.locator, '第 3 节');
-  assert.equal(s2.lib!.itemStatus.get(it.id)!.changed, false);
+  assert.equal(s2.lib!.itemStatus.get(it.id)!.exists, true);
+  assert.deepEqual(unregisteredNames(s2, topic.id), []);
 
+  // 内容被替换：只认名称和类型，不提示复核，摘要保留
   put(path.join(folder, '标定论文.pdf'), 'new-version-with-different-size');
   s2.refresh();
   it = s2.lib!.catalogs.get(topic.id)!.items[0];
   assert.equal(it.humanSummary, '用不同姿态的平面标定板估计相机参数。');
-  assert.equal(s2.lib!.itemStatus.get(it.id)!.changed, true);
-  s2.updateItem(topic.id, it.id, { acknowledge: true });
-  assert.equal(s2.lib!.itemStatus.get(it.id)!.changed, false);
+  const st = s2.lib!.itemStatus.get(it.id)!;
+  assert.equal(st.exists, true);
+  assert.equal('changed' in st, false);
+  assert.deepEqual(unregisteredNames(s2, topic.id), []);
 });
 
-test('同名冲突不覆盖：先报告，再选择保留两份', () => {
+test('同名冲突不覆盖：先报告，再选择保留两份；已在目录里的文件不再复制', () => {
   const { session, dir } = newLibrary();
   const topic = addFolderTopic(session, '张正友标定');
   const folder = folderOf(session, dir, topic.id);
   put(path.join(folder, '标定论文.pdf'), 'in-folder');
   session.refresh();
   const cat = () => session.lib!.catalogs.get(topic.id)!;
+  assert.equal(cat().items.length, 0);
 
   const outside = path.join(ROOT, 'tests/.tmp/outside-' + process.pid, '标定论文.pdf');
   put(outside, 'outside');
@@ -123,25 +152,32 @@ test('同名冲突不覆盖：先报告，再选择保留两份', () => {
   assert.equal(r1.added.length, 0);
   assert.equal(r1.conflicts.length, 1);
   assert.equal(r1.conflicts[0].target, path.join(folder, '标定论文.pdf'));
-  assert.equal(cat().items.length, 1);
+  assert.equal(cat().items.length, 0);
   assert.equal(fs.readFileSync(path.join(folder, '标定论文.pdf'), 'utf8'), 'in-folder');
 
   const r2 = session.addResources(topic.id, { paths: [outside], onConflict: 'keep-both' });
-  assert.equal(r2.added.length, 1);
-  assert.equal(r2.added[0].path, '标定论文 (2).pdf');
+  assert.deepEqual(r2.added, ['标定论文 (2).pdf']);
   assert.equal(fs.readFileSync(path.join(folder, '标定论文.pdf'), 'utf8'), 'in-folder');
   assert.equal(fs.readFileSync(path.join(folder, '标定论文 (2).pdf'), 'utf8'), 'outside');
+  assert.equal(cat().items.length, 0);
 
-  // 已在主题目录内的文件只需登记；重复添加不产生第二条
+  // 已在主题目录内的文件不复制、不登记，交给“未登记”
   put(path.join(folder, '新笔记.md'), 'note');
   const r3 = session.addResources(topic.id, { paths: [path.join(folder, '新笔记.md')] });
-  assert.equal(r3.added.length, 1);
+  assert.equal(r3.added.length, 0);
+  assert.deepEqual(r3.skippedExisting, ['新笔记.md']);
   const r4 = session.addResources(topic.id, { paths: [path.join(folder, '新笔记.md')] });
   assert.equal(r4.added.length, 0);
-  assert.equal(cat().items.length, 3);
+  assert.deepEqual(r4.skippedExisting, ['新笔记.md']);
+  assert.equal(cat().items.length, 0);
+
+  // 清单文件不能被添加
+  const r5 = session.addResources(topic.id, { paths: [path.join(folder, 'catalog.json')] });
+  assert.equal(r5.added.length, 0);
+  assert.equal(r5.errors.length, 1);
 });
 
-test('A12 永久删除：先预览不改动，确认后清除块和独占资料，旧撤销记录失效', () => {
+test('A12 永久删除：先预览不改动，确认后清除块和独占资料，旧撤销记录失效', async () => {
   const { session, dir } = newLibrary();
   const lib = session.lib!;
   const cal = byTitle(session, 'Calibration、线性代数与矩阵变换');
@@ -151,6 +187,8 @@ test('A12 永久删除：先预览不改动，确认后清除块和独占资料�
   put(path.join(folder, '标定论文.pdf'), 'pdf');
   put(path.join(folder, 'calibration-demo', 'README.md'), '#');
   session.refresh();
+  register(session, z.id, '标定论文.pdf');
+  register(session, z.id, 'calibration-demo');
   const res = session.trash(q.id) as any;
 
   const preview = session.purgePreview(res.trashId);
@@ -163,7 +201,7 @@ test('A12 永久删除：先预览不改动，确认后清除块和独占资料�
   assert.ok(fs.existsSync(path.join(folder, '标定论文.pdf')));
   assert.equal(lib.trash.size, 1);
 
-  const out = session.purge(res.trashId);
+  const out = await session.purge(res.trashId);
   assert.equal(out.removedNodes, 2);
   assert.equal(lib.nodes.has(q.id), false);
   assert.equal(lib.nodes.has(z.id), false);
@@ -173,11 +211,11 @@ test('A12 永久删除：先预览不改动，确认后清除块和独占资料�
 
   const u = session.undo();
   assert.equal(u.applied, false);
-  assert.equal(u.skipped, 3);
+  assert.ok(u.skipped >= 3);
   assert.equal(lib.nodes.has(q.id), false);
 });
 
-test('A13 仍被引用的原文不会被静默清除', () => {
+test('A13 仍被引用的原文不会被静默清除', async () => {
   const { session, dir } = newLibrary();
   const lib = session.lib!;
   const a = addFolderTopic(session, '张正友标定');
@@ -185,7 +223,7 @@ test('A13 仍被引用的原文不会被静默清除', () => {
   const paperPath = path.join(folderOf(session, dir, a.id), '标定论文.pdf');
   put(paperPath, 'pdf');
   session.refresh();
-  const paper = lib.catalogs.get(a.id)!.items[0];
+  const paper = register(session, a.id, '标定论文.pdf');
 
   session.addReference(b.id, paper.id);
   const refItem = lib.catalogs.get(b.id)!.items[0];
@@ -201,13 +239,13 @@ test('A13 仍被引用的原文不会被静默清除', () => {
   assert.equal(preview.blocked, true);
   assert.equal(preview.references[0].refs[0].topicId, b.id);
   assert.equal(preview.references[0].refs[0].where, 'main');
-  assert.throws(() => session.purge(res.trashId), /引用/);
+  await assert.rejects(() => session.purge(res.trashId), /引用/);
   assert.ok(fs.existsSync(paperPath));
   assert.throws(() => session.removeItem(a.id, paper.id), /引用/);
 
   session.removeItem(b.id, refItem.id);
   assert.equal(session.purgePreview(res.trashId).blocked, false);
-  session.purge(res.trashId);
+  await session.purge(res.trashId);
   assert.ok(!fs.existsSync(paperPath));
 });
 
@@ -243,8 +281,7 @@ test('文件被移走：条目保留、给出候选，重新定位后沿用 ID �
   const bFolder = folderOf(session, dir, b.id);
   put(path.join(aFolder, '标定论文.pdf'), 'pdf');
   session.refresh();
-  const item = lib.catalogs.get(a.id)!.items[0];
-  session.updateItem(a.id, item.id, { humanSummary: '人工摘要' });
+  const item = register(session, a.id, '标定论文.pdf', '人工摘要');
 
   fs.renameSync(path.join(aFolder, '标定论文.pdf'), path.join(bFolder, '标定论文.pdf'));
   session.refresh();
@@ -283,7 +320,7 @@ test('外部资源只登记链接；路径失效时提示重新定位', () => {
   assert.equal(lib.catalogs.get(topic.id)!.items.length, 2);
 });
 
-test('移除登记保留文件；目录可由用户改判为项目', () => {
+test('移除登记后条目进入“未登记”，不会被自动登记回来', () => {
   const { session, dir } = newLibrary();
   const lib = session.lib!;
   const topic = addFolderTopic(session, '张正友标定');
@@ -292,12 +329,82 @@ test('移除登记保留文件；目录可由用户改判为项目', () => {
   put(path.join(folder, 'demo', 'main.py'), 'print(1)');
   session.refresh();
   const cat = () => lib.catalogs.get(topic.id)!;
-  const notes = cat().items.find((i) => i.path === 'notes')!;
+
+  const notes = register(session, topic.id, 'notes', '笔记目录');
+  register(session, topic.id, 'demo', '演示工程');
   assert.equal(notes.kind, 'folder');
   session.updateItem(topic.id, notes.id, { kind: 'project', notes: '备注保留' });
   assert.equal(cat().items.find((i) => i.id === notes.id)!.kind, 'project');
   assert.equal(cat().items.find((i) => i.id === notes.id)!.notes, '备注保留');
+
   session.removeItem(topic.id, notes.id);
   assert.equal(cat().items.length, 1);
   assert.ok(fs.existsSync(path.join(folder, 'notes', 'a.md')));
+  // 文件还在目录里：条目回到“未登记”，摘要不保留
+  assert.deepEqual(unregisteredNames(session, topic.id), ['notes']);
+  assert.equal(readJson(path.join(folder, 'catalog.json')).items.length, 1);
+
+  // 反复刷新都不会把它登记回来
+  session.refresh();
+  session.refresh();
+  assert.equal(cat().items.length, 1);
+  assert.equal(cat().items.some((i) => i.path === 'notes'), false);
+  assert.deepEqual(unregisteredNames(session, topic.id), ['notes']);
+
+  // 重开应用也不会回来
+  session.close();
+  const s2 = track(new Session());
+  s2.open(dir);
+  assert.equal(s2.lib!.catalogs.get(topic.id)!.items.length, 1);
+  assert.deepEqual(unregisteredNames(s2, topic.id), ['notes']);
+
+  // 重新登记必须重新写人工摘要
+  assert.throws(() => s2.registerItem(topic.id, { path: 'notes', humanSummary: '' }), /人工摘要/);
+  const again = register(s2, topic.id, 'notes', '重新写的摘要');
+  assert.equal(again.humanSummary, '重新写的摘要');
+  assert.equal(again.notes, null);
+  assert.deepEqual(unregisteredNames(s2, topic.id), []);
+});
+
+test('被知识关联当作依据的资料不能移除登记', () => {
+  const { session, dir } = newLibrary();
+  const lib = session.lib!;
+  const a = addFolderTopic(session, '张正友标定');
+  const b = addFolderTopic(session, '标定案例', 'FF Stereo');
+  put(path.join(folderOf(session, dir, a.id), '标定论文.pdf'), 'pdf');
+  session.refresh();
+  const paper = register(session, a.id, '标定论文.pdf');
+
+  session.addLink(b.id, { type: 'uses', targetNodeId: a.id, sourceResourceId: paper.id });
+  assert.throws(() => session.removeItem(a.id, paper.id), /依据/);
+  assert.equal(lib.catalogs.get(a.id)!.items.length, 1);
+
+  session.removeLink(b.id, 0);
+  session.removeItem(a.id, paper.id);
+  assert.equal(lib.catalogs.get(a.id)!.items.length, 0);
+  assert.deepEqual(unregisteredNames(session, a.id), ['标定论文.pdf']);
+});
+
+test('文件夹按一个对象登记：内部新增不产生未登记条目，只认名称', () => {
+  const { session, dir } = newLibrary();
+  const lib = session.lib!;
+  const topic = addFolderTopic(session, '张正友标定');
+  const folder = folderOf(session, dir, topic.id);
+  put(path.join(folder, 'demo', 'main.py'), 'print(1)');
+  session.refresh();
+  const demo = register(session, topic.id, 'demo', '演示工程');
+  assert.deepEqual(unregisteredNames(session, topic.id), []);
+
+  // 文件夹内部新增、改名都不影响登记状态
+  put(path.join(folder, 'demo', 'README.md'), '#');
+  put(path.join(folder, 'demo', 'src', 'x.py'), 'x');
+  session.refresh();
+  assert.deepEqual(unregisteredNames(session, topic.id), []);
+  assert.equal(lib.itemStatus.get(demo.id)!.exists, true);
+
+  // 主题目录下新增顶层条目才是未登记
+  put(path.join(folder, '新文件.txt'), 'x');
+  session.refresh();
+  assert.deepEqual(unregisteredNames(session, topic.id), ['新文件.txt']);
+  assert.equal(lib.catalogs.get(topic.id)!.items.length, 1);
 });

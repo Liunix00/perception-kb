@@ -171,12 +171,18 @@ export function buildSample(dir: string): Sample {
   }
   s.refresh();
 
-  const catalog = lib.catalogs.get(ids.zhang)!;
-  const paper = catalog.items.find((i) => i.path === '标定论文.pdf')!;
-  const demo = catalog.items.find((i) => i.path === 'calibration-demo')!;
-  s.updateItem(ids.zhang, demo.id, { kind: 'project', entryPoint: 'README.md' });
-  s.updateItem(ids.zhang, paper.id, {
-    humanSummary: '用不同姿态的平面标定板估计相机参数，可用于解释采集姿态的选择。',
+  // 示例库里的资料都已写好人工摘要并确认登记；没登记的只算“未登记”。
+  const register = (topicId: string, name: string, summary: string): string =>
+    (s.registerItem(topicId, { path: name, humanSummary: summary }) as { itemId: string }).itemId;
+  const paperId = register(ids.zhang, '标定论文.pdf', '用不同姿态的平面标定板估计相机参数，可用于解释采集姿态的选择。');
+  register(ids.zhang, '笔记.md', '标定板姿态越多，约束越充分。');
+  const demoId = register(ids.zhang, 'calibration-demo', '平面标定演示工程，入口是 README.md。');
+  register(ids.stereo, '双目标定论文.pdf', '双目标定与极线几何的基本流程。');
+  register(ids.vo, '里程计笔记.md', '特征点匹配后，用对极几何恢复相对位姿。');
+  register(ids.recon, 'reconstruction-demo', '三维重建演示工程，含大量源码与数据。');
+
+  s.updateItem(ids.zhang, demoId, { kind: 'project', entryPoint: 'README.md' });
+  s.updateItem(ids.zhang, paperId, {
     notes: '面试追问：为什么至少需要三个不同姿态？',
     source: { url: 'https://doi.org/10.1109/34.888718' },
   });

@@ -13,12 +13,14 @@ import type {
   NodePatch,
   OpenResult,
   RecentEntry,
+  RegisterItemInput,
   Snapshot,
   ViewState,
 } from './types';
 
 export type DraftMode = 'child' | 'sibling' | 'text-child';
-export type ItemFilter = 'all' | 'todo' | 'issues';
+/** all：已登记的附件；unregistered：目录里尚未登记的条目。 */
+export type ItemFilter = 'all' | 'unregistered' | 'todo' | 'issues';
 
 export interface Toast {
   id: number;
@@ -62,7 +64,7 @@ export interface DragState {
 
 export type DialogState =
   | { kind: 'purge'; trashId: string }
-  | { kind: 'conflict'; topicId: string; paths: string[]; asProject: boolean; conflicts: { source: string; target: string }[] }
+  | { kind: 'conflict'; topicId: string; paths: string[]; conflicts: { source: string; target: string }[] }
   | { kind: 'external'; topicId: string }
   | { kind: 'reference'; topicId: string }
   | { kind: 'link'; nodeId: string }
@@ -158,10 +160,13 @@ export interface KbState {
   clearHistory: () => Promise<void>;
 
   // 资料
-  addFiles: (topicId: string, paths: string[], asProject?: boolean) => Promise<AddResourcesResult | null>;
+  /** 只把文件复制进主题目录，不登记；登记在“未登记”里确认。 */
+  addFiles: (topicId: string, paths: string[]) => Promise<AddResourcesResult | null>;
   resolveConflict: (keepBoth: boolean) => Promise<void>;
   updateItem: (topicId: string, itemId: string, patch: ItemPatch) => Promise<void>;
   removeItem: (topicId: string, itemId: string) => Promise<void>;
+  /** 确认登记一条未登记条目，必须带人工摘要。 */
+  registerItem: (topicId: string, input: RegisterItemInput) => Promise<void>;
   addExternal: (topicId: string, input: { path: string; title?: string }) => Promise<void>;
   addReference: (topicId: string, targetItemId: string) => Promise<void>;
   relink: (topicId: string, itemId: string, candidateRel: string) => Promise<void>;
@@ -169,6 +174,8 @@ export interface KbState {
   listTree: (topicId: string, itemId: string, subPath: string) => Promise<{ entries: import('./types').TreeEntry[]; truncated: boolean }>;
   openItemPreview: (topicId: string, itemId: string) => Promise<void>;
   openTreeFilePreview: (topicId: string, itemId: string, relPath: string) => Promise<void>;
+  /** 预览尚未登记的文件（绝对路径）。 */
+  openPathPreview: (topicId: string, name: string, abs: string) => Promise<void>;
   closePreview: () => void;
   recordLocator: (text: string) => Promise<void>;
   setFocusItem: (target: { topicId: string; itemId: string } | null) => void;
@@ -884,17 +891,22 @@ export const useKb = create<KbState>()((set, get) => {
 
     // ---------- 资料 ----------
 
-    addFiles: async (topicId, paths, asProject = false) => {
+    addFiles: async (topicId, paths) => {
       if (!paths.length) return null;
       try {
-        const res = await kb.addResources(topicId, { paths, asProject });
+        const res = await kb.addResources(topicId, { paths });
         await sync();
-        if (res.added.length) get().toast('success', '已添加 ' + res.added.length + ' 项资料');
+        if (res.added.length) {
+          get().toast('success', '已复制 ' + res.added.length + ' 项到主题目录，写完人工摘要后在“未登记”里确认登记');
+          set({ itemFilter: 'unregistered' });
+        }
+        if (res.skippedExisting.length) {
+          get().toast('info', '已在主题目录中：' + res.skippedExisting.slice(0, 4).join('、') + (res.skippedExisting.length > 4 ? ' 等' : '') + '。可在“未登记”里确认登记。');
+        }
         if (res.skippedHeavy.length) get().toast('info', '已跳过依赖或构建目录：' + res.skippedHeavy.slice(0, 4).join('、') + (res.skippedHeavy.length > 4 ? ' 等' : ''));
         if (res.skippedLinks) get().toast('info', '已跳过 ' + res.skippedLinks + ' 个符号链接');
         for (const msg of res.errors) get().toast('error', msg);
-        if (res.conflicts.length) set({ dialog: { kind: 'conflict', topicId, paths, asProject, conflicts: res.conflicts } });
-        else if (res.added.length === 1) set({ focusItem: { topicId, itemId: res.added[0].id } });
+        if (res.conflicts.length) set({ dialog: { kind: 'conflict', topicId, paths, conflicts: res.conflicts } });
         return res;
       } catch (e) {
         fail(e);
@@ -907,9 +919,12 @@ export const useKb = create<KbState>()((set, get) => {
       set({ dialog: null });
       if (!d || d.kind !== 'conflict' || !keepBoth) return;
       try {
-        const res = await kb.addResources(d.topicId, { paths: d.paths, asProject: d.asProject, onConflict: 'keep-both' });
+        const res = await kb.addResources(d.topicId, { paths: d.paths, onConflict: 'keep-both' });
         await sync();
-        if (res.added.length) get().toast('success', '已保留两份，新增 ' + res.added.length + ' 项资料');
+        if (res.added.length) {
+          get().toast('success', '已保留两份，新增 ' + res.added.length + ' 项，写完人工摘要后在“未登记”里确认登记');
+          set({ itemFilter: 'unregistered' });
+        }
       } catch (e) {
         fail(e);
       }
@@ -931,9 +946,22 @@ export const useKb = create<KbState>()((set, get) => {
         await sync();
         const s = get();
         if (s.preview && s.preview.itemId === itemId) set({ preview: null });
-        get().toast('info', '已移除登记，文件仍保留在主题目录中');
+        get().toast('info', '已移除登记，文件仍在主题目录中，可在“未登记”里重新登记');
       } catch (e) {
         fail(e);
+      }
+    },
+
+    registerItem: async (topicId, input) => {
+      try {
+        const res = (await kb.registerItem(topicId, input)) as { itemId?: string } | null;
+        await sync();
+        const itemId = res?.itemId;
+        if (itemId) set({ focusItem: { topicId, itemId }, itemFilter: 'all' });
+        get().toast('success', '已登记「' + (input.title?.trim() || input.path) + '」');
+      } catch (e) {
+        fail(e);
+        throw e;
       }
     },
 
@@ -1007,6 +1035,14 @@ export const useKb = create<KbState>()((set, get) => {
       const abs = baseAbs.replace(/[\\/]+$/, '') + '/' + relPath;
       try {
         set({ preview: { topicId, itemId, name: relPath.split('/').pop() ?? relPath, abs, url: await kb.previewUrl(abs), locator: locatorKind(abs) } });
+      } catch (e) {
+        fail(e);
+      }
+    },
+
+    openPathPreview: async (topicId, name, abs) => {
+      try {
+        set({ preview: { topicId, itemId: null, name, abs, url: await kb.previewUrl(abs), locator: locatorKind(abs) } });
       } catch (e) {
         fail(e);
       }

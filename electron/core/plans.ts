@@ -22,7 +22,7 @@ import { CATALOG_FILE, Library, TOPICS_DIR, cloneCatalog, cloneItem, cloneNode }
 import { newNodeId, newResourceId, newTrashId } from './ids';
 import { nextBranchColor } from './colors';
 import { folderNameFor, fromPosix, isInside, stripExtension, toPosix } from './paths';
-import { HEAVY_DIRS, exists, fingerprintFile, isDirectory, listDirSafe, looksLikeProject, statSafe, uniqueDestName } from './fsutil';
+import { HEAVY_DIRS, exists, isDirectory, isIgnoredName, listDirSafe, looksLikeProject, statSafe, uniqueDestName } from './fsutil';
 import { OpError } from './errors';
 
 export { OpError };
@@ -460,18 +460,19 @@ export function planCopyTree(srcDir: string, destRel: string): CopyPlan {
 
 export interface AddResourcesInput {
   paths: string[];
-  /** 目录按“项目”登记为一项。 */
-  asProject?: boolean;
   /** 同名冲突的处理；省略时只报告冲突，不做任何改动。 */
   onConflict?: 'keep-both' | 'skip';
 }
 
 export interface AddResourcesResult {
-  added: ResourceItem[];
+  /** 复制进主题目录的条目名（尚未登记）。 */
+  added: string[];
   conflicts: { source: string; target: string }[];
   skippedHeavy: string[];
   skippedLinks: number;
   errors: string[];
+  /** 已经在主题目录里的条目名。 */
+  skippedExisting: string[];
 }
 
 function newItem(lib: Library, kind: ResourceKind, title: string, itemPath: string): ResourceItem {
@@ -496,11 +497,7 @@ export function planAddResources(
   lib.assertWritable([topicId]);
   const dirAbs = lib.abs(node.folder);
   if (!isDirectory(dirAbs)) throw new OpError('主题目录不存在，请先重新定位');
-  const cat = cloneCatalog(lib.catalogs.get(topicId) as CatalogDoc);
-  const registered = new Set(
-    cat.items.filter((it) => it.kind === 'file' || it.kind === 'project' || it.kind === 'folder').map((it) => it.path),
-  );
-  const result: AddResourcesResult = { added: [], conflicts: [], skippedHeavy: [], skippedLinks: 0, errors: [] };
+  const result: AddResourcesResult = { added: [], conflicts: [], skippedHeavy: [], skippedLinks: 0, errors: [], skippedExisting: [] };
   const b = new PlanBuilder(lib);
   const pendingNames = new Set<string>();
 
@@ -512,15 +509,14 @@ export function planAddResources(
       continue;
     }
     const name = path.basename(src);
+    if (isIgnoredName(name)) {
+      result.errors.push('不能添加清单或系统文件：' + name);
+      continue;
+    }
     const alreadyInside = path.dirname(src) === path.resolve(dirAbs) && isInside(dirAbs, src);
     if (alreadyInside) {
-      if (registered.has(name) || pendingNames.has(name)) continue;
-      const item = lib.makeItem(dirAbs, name);
-      if (input.asProject && item.kind === 'folder') item.kind = 'project';
-      cat.items.push(item);
-      registered.add(name);
-      pendingNames.add(name);
-      result.added.push(item);
+      // 已经在主题目录里：不需要复制，登记与否由用户在“未登记”里确认。
+      result.skippedExisting.push(name);
       continue;
     }
     const conflict = exists(path.join(dirAbs, name)) || pendingNames.has(name);
@@ -531,30 +527,21 @@ export function planAddResources(
     if (conflict && input.onConflict === 'skip') continue;
     const destName = conflict ? uniqueDestName(dirAbs, name) : name;
     const destRel = node.folder + '/' + destName;
-    let item: ResourceItem;
     if (st.isDirectory()) {
       const tree = planCopyTree(src, destRel);
       for (const c of tree.copies) b.copy(c.src, c.dest);
       for (const d of tree.dirs) b.createdDir(d);
       result.skippedHeavy.push(...tree.skippedHeavy);
       result.skippedLinks += tree.skippedLinks;
-      const kind: ResourceKind = input.asProject || looksLikeProject(src) ? 'project' : 'folder';
-      item = newItem(lib, kind, destName, destName);
-      if (kind === 'project') lib.applyProjectDefaults(item, src);
     } else {
       b.copy(src, destRel);
-      item = newItem(lib, 'file', stripExtension(destName), destName);
-      item.fingerprint = fingerprintFile(src, st);
     }
-    cat.items.push(item);
-    registered.add(destName);
     pendingNames.add(destName);
-    result.added.push(item);
+    result.added.push(destName);
   }
 
   result.skippedHeavy = [...new Set(result.skippedHeavy)];
   if (!result.added.length) return { plan: null, result };
-  b.saveCatalog(topicId, cat);
   const plan = b.build('addResources', '添加 ' + result.added.length + ' 项资料到「' + node.title + '」', result);
   return { plan, result };
 }
@@ -571,8 +558,6 @@ export interface ItemPatch {
   project?: ProjectRoles | null;
   /** 用户改判目录的展示方式。 */
   kind?: 'file' | 'project' | 'folder';
-  /** 确认已复核当前内容。 */
-  acknowledge?: boolean;
 }
 
 function cleanText(v: string | null | undefined): string | null {
@@ -637,19 +622,10 @@ export function planUpdateItem(lib: Library, topicId: string, itemId: string, pa
     if (item.kind !== 'file' && item.kind !== 'project' && item.kind !== 'folder') throw new OpError('该条目不能改判展示方式');
     item.kind = patch.kind;
   }
-  if (patch.acknowledge) {
-    const dirAbs = lib.topicDir(topicId);
-    const fileAbs = dirAbs ? path.join(dirAbs, fromPosix(item.path)) : null;
-    const st = fileAbs ? statSafe(fileAbs) : null;
-    if (!fileAbs || !st || !st.isFile()) throw new OpError('文件不存在，无法核对');
-    item.fingerprint = fingerprintFile(fileAbs, st, lib.fpCache, node.folder + '/' + item.path);
-  }
-
   next.items[idx] = item;
   const b = new PlanBuilder(lib);
   b.saveCatalog(topicId, next);
-  const label = patch.acknowledge ? '确认复核「' + item.title + '」' : '更新资料「' + item.title + '」';
-  return b.build('updateItem', label, { topicId, itemId });
+  return b.build('updateItem', '更新资料「' + item.title + '」', { topicId, itemId });
 }
 
 /** 登记库外资源：只记链接或库外路径，不复制文件。 */
@@ -704,6 +680,12 @@ export function planRemoveItem(lib: Library, topicId: string, itemId: string): P
       const where = refs.map((r) => lib.nodes.get(r.topicId)?.title ?? r.topicId).join('、');
       throw new OpError('这份资料仍被「' + where + '」引用，请先移除那些引用');
     }
+  }
+  // 移除后条目会回到“未登记”，关联里指向它的依据资料将无从恢复，所以先拦下。
+  const linkUsers = [...lib.nodes.values()].filter((n) => n.links.some((l) => l.sourceResourceId === itemId));
+  if (linkUsers.length) {
+    const where = linkUsers.map((n) => n.title).join('、');
+    throw new OpError('这份资料仍被「' + where + '」的关联当作依据，请先移除那些关联');
   }
   const next = cloneCatalog(cat);
   next.items.splice(idx, 1);
@@ -766,9 +748,7 @@ export function planRelink(lib: Library, topicId: string, itemId: string, candid
     }
     updated.path = destName;
   }
-  if (st.isFile()) {
-    updated.fingerprint = fingerprintFile(src, st, lib.fpCache, toPosix(path.relative(lib.rootDir, src)));
-  } else if (st.isDirectory()) {
+  if (st.isDirectory()) {
     updated.kind = updated.kind === 'file' ? (looksLikeProject(src) ? 'project' : 'folder') : updated.kind;
     lib.applyProjectDefaults(updated, src);
   }
@@ -777,26 +757,59 @@ export function planRelink(lib: Library, topicId: string, itemId: string, candid
   return b.build('relink', '重新定位「' + item.title + '」', { topicId, itemId }) as Plan;
 }
 
-/** 自动登记扫描时发现的新文件，以及文件类型变化。 */
-export function planRegisterScanned(
-  lib: Library,
-  found: { topicId: string; items: ResourceItem[]; kindChanges: { id: string; kind: ResourceKind }[] }[],
-): Plan | null {
-  const b = new PlanBuilder(lib);
-  let count = 0;
-  for (const f of found) {
-    const cat = lib.catalogs.get(f.topicId);
-    if (!cat) continue;
-    const next = cloneCatalog(cat);
-    for (const it of f.items) {
-      next.items.push(cloneItem(it));
-      count++;
-    }
-    for (const change of f.kindChanges) {
-      const it = next.items.find((x) => x.id === change.id);
-      if (it) it.kind = change.kind;
-    }
-    b.saveCatalog(f.topicId, next);
+export interface RegisterItemInput {
+  /** 主题目录里的顶层条目名。 */
+  path: string;
+  /** 人工摘要，必填：写完才允许确认登记。 */
+  humanSummary: string;
+  title?: string;
+  notes?: string | null;
+  source?: ResourceSource | null;
+  /** 目录可改判为项目或普通目录。 */
+  kind?: 'file' | 'project' | 'folder';
+  entryPoint?: string | null;
+  project?: ProjectRoles | null;
+}
+
+/** 确认登记：把主题目录里的一条未登记条目写进清单。 */
+export function planRegisterItem(lib: Library, topicId: string, input: RegisterItemInput): Plan {
+  const node = lib.nodes.get(topicId);
+  const cat = lib.catalogs.get(topicId);
+  if (!node || !cat || node.storageType !== 'folder' || !node.folder) throw new OpError('不是资料主题');
+  lib.assertWritable([topicId]);
+  const dirAbs = lib.abs(node.folder);
+  if (!isDirectory(dirAbs)) throw new OpError('主题目录不存在，请先重新定位');
+  const name = (input.path ?? '').trim();
+  if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) throw new OpError('资料路径不合法');
+  if (isIgnoredName(name)) throw new OpError('不能登记清单或系统文件');
+  const abs = path.join(dirAbs, name);
+  const st = statSafe(abs);
+  if (!st) throw new OpError('主题目录里已经没有这个文件：' + name);
+  if (cat.items.some((it) => (it.kind === 'file' || it.kind === 'project' || it.kind === 'folder') && it.path === name)) {
+    throw new OpError('这份资料已经登记过了');
   }
-  return b.build('scan', '登记 ' + count + ' 项新发现的资料', { count }, { system: true });
+  const summary = cleanText(input.humanSummary);
+  if (!summary) throw new OpError('请先写人工摘要，再确认登记');
+  const isDir = st.isDirectory();
+  let kind: ResourceKind = isDir ? (looksLikeProject(abs) ? 'project' : 'folder') : 'file';
+  if (input.kind) {
+    if (input.kind === 'file' && isDir) throw new OpError('目录不能登记为文件');
+    if ((input.kind === 'project' || input.kind === 'folder') && !isDir) throw new OpError('文件不能登记为目录');
+    kind = input.kind;
+  }
+  const item = lib.makeItem(dirAbs, name);
+  item.kind = kind;
+  const title = cleanText(input.title);
+  if (title) item.title = title;
+  item.humanSummary = summary;
+  item.notes = cleanText(input.notes);
+  item.source = cleanSource(input.source);
+  if (input.entryPoint !== undefined) item.entryPoint = cleanText(input.entryPoint);
+  if (input.project !== undefined) item.project = cleanProject(input.project);
+  if (isDir) lib.applyProjectDefaults(item, abs);
+  const next = cloneCatalog(cat);
+  next.items.push(item);
+  const b = new PlanBuilder(lib);
+  b.saveCatalog(topicId, next);
+  return b.build('registerItem', '登记「' + item.title + '」', { topicId, itemId: item.id }) as Plan;
 }

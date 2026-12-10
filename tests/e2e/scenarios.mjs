@@ -301,7 +301,7 @@ export const scenarios = [
 
   {
     id: 'A05',
-    title: '外部加入的 PDF 各登记一次，项目占一行并可展开',
+    title: '外部放入的文件先“未登记”，写完摘要确认登记后才进清单',
     async run(ctx) {
       const { dir, s } = sample(ctx);
       const monoDir = s.dirOf('mono');
@@ -311,57 +311,78 @@ export const scenarios = [
       const { app, page } = await ctx.launch(dir);
       await searchGo(page, '单目标定');
       await page.waitForSelector(T('items-section'));
-      const idsOf = () =>
-        ctx.fx
-          .readCatalog(dir, s.ids.mono)
-          .items.map((i) => i.id)
-          .sort();
-      await waitFor(() => ctx.fx.readCatalog(dir, s.ids.mono).items.length === 2, '重开后两篇 PDF 各登记一次');
-      const ids1 = idsOf();
-      eq(new Set(ids1).size, 2, '两条记录 ID 不同');
+      const cat = () => ctx.fx.readCatalog(dir, s.ids.mono);
+      const unregCard = (name) => '[data-testid="unregistered"][data-path="' + name + '"]';
+      const unregCount = async () => Number((await page.textContent(T('filter-unregistered'))).replace('未登记', '').trim());
+
+      // 目录里有、清单里没有：只出现在“未登记”，不写盘
+      await waitFor(async () => (await unregCount()) === 2, '两篇 PDF 出现在未登记');
+      eq((await page.textContent(T('filter-all'))).trim(), '附件 0', '附件标签计数');
+      eq(cat().items.length, 0, '清单为空');
+      await page.click(T('filter-unregistered'));
+      await waitFor(async () => (await page.$$(T('unregistered'))).length === 2, '未登记列表两条');
+
+      // 没写人工摘要不能登记
+      ok(await page.isDisabled(unregCard('论文 A.pdf') + ' [data-testid="unregistered-register"]'), '未写摘要时不能确认登记');
+      await page.fill(unregCard('论文 A.pdf') + ' [data-testid="unregistered-summary"]', SUMMARY);
+      ok(!(await page.isDisabled(unregCard('论文 A.pdf') + ' [data-testid="unregistered-register"]')), '写完摘要后可以登记');
+      await page.click(unregCard('论文 A.pdf') + ' [data-testid="unregistered-register"]');
+      await waitFor(() => cat().items.length === 1, '确认登记后进清单');
+      const first = cat().items[0];
+      eq(first.path, '论文 A.pdf', '登记的是所选文件');
+      eq(first.humanSummary, SUMMARY, '人工摘要随之落盘');
+      eq(first.kind, 'file', '文件类型');
+      await waitFor(async () => (await unregCount()) === 1, '未登记少一项');
+
+      // 反复刷新：已登记的不重复，未登记的不自动登记
       for (let i = 0; i < 3; i += 1) {
         await page.click(T('refresh'));
         await sleep(200);
       }
-      eq(idsOf(), ids1, '重复刷新只更新已有记录');
-      eq((await page.$$(T('item'))).length, 2, '右栏两条记录');
+      eq(cat().items.length, 1, '重复刷新不会重复登记');
+      eq(await unregCount(), 1, '另一篇仍未登记');
 
-      // 作为项目导入一套源码
+      // 添加文件夹：只复制，不登记
       const src = path.join(ctx.dir, 'src', 'mono-demo');
       ctx.fx.writeFile(path.join(src, 'README.md'), '# 单目标定演示\n\n运行：python src/main.py\n');
       ctx.fx.writeFile(path.join(src, 'src', 'main.py'), 'print("ok")\n');
       ctx.fx.writeFile(path.join(src, 'src', 'board.py'), 'BOARD = 9\n');
       ctx.fx.writeFile(path.join(src, 'requirements.txt'), 'numpy\n');
       await stubOpenDialogs(app, [src]);
-      await page.click(T('add-project'));
-      await waitFor(() => ctx.fx.readCatalog(dir, s.ids.mono).items.length === 3, '项目导入后共三条');
-      const cat = ctx.fx.readCatalog(dir, s.ids.mono);
-      const proj = cat.items.find((i) => i.kind === 'project');
-      ok(proj, '项目按一条记录登记');
-      eq(proj.path, 'mono-demo', '项目路径');
-      ok(fs.existsSync(path.join(monoDir, 'mono-demo', 'src', 'main.py')), '项目文件已复制进主题目录');
+      await page.click(T('add-folder'));
+      await waitFor(() => fs.existsSync(path.join(monoDir, 'mono-demo', 'src', 'main.py')), '文件夹已复制进主题目录');
+      eq(cat().items.length, 1, '复制不登记');
       ok(fs.existsSync(path.join(src, 'README.md')), '原始来源文件保留');
+      await waitFor(async () => (await unregCount()) === 2, '文件夹出现在未登记');
 
-      eq((await page.$$(T('item'))).length, 3, '清单首页只增加一项');
+      // 文件夹按一个对象登记
+      await page.click(T('filter-unregistered'));
+      await page.waitForSelector(unregCard('mono-demo'));
+      await page.fill(unregCard('mono-demo') + ' [data-testid="unregistered-summary"]', '单目标定演示工程。');
+      await page.click(unregCard('mono-demo') + ' [data-testid="unregistered-register"]');
+      await waitFor(() => cat().items.length === 2, '文件夹登记为一条');
+      const proj = cat().items.find((i) => i.path === 'mono-demo');
+      eq(proj.kind, 'project', '按项目登记');
+      eq(proj.humanSummary, '单目标定演示工程。', '摘要落盘');
+      eq((await page.$$(T('item'))).length, 2, '右栏两条记录');
+      eq((await page.$$(T('chip-summarized'))).length, 2, '已登记的都有人工摘要');
       await page.click(itemCard(proj.id) + ' [data-testid="item-tree-toggle"]');
       await page.waitForSelector('[data-testid="tree-row"][data-rel="README.md"]');
       await page.click('[data-testid="tree-row"][data-rel="src"] button[aria-label="展开或收起"]');
       await page.waitForSelector('[data-testid="tree-row"][data-rel="src/main.py"]');
 
-      const ids2 = idsOf();
-      eq(ids2.length, 3, '三个条目');
-      eq(new Set(ids2).size, 3, '三个条目 ID 互不相同');
+      const ids2 = cat().items.map((i) => i.id);
+      eq(new Set(ids2).size, 2, '条目 ID 互不相同');
       await page.click(T('refresh'));
       await sleep(200);
-      eq(idsOf(), ids2, '刷新后 ID 不变');
-      eq((await page.$$(T('chip-todo'))).length, 3, '未写摘要时显示待补状态');
-      for (const it of cat.items) eq(it.aiSummary, null, 'AI 摘要为空');
+      eq(cat().items.map((i) => i.id), ids2, '刷新后 ID 不变');
+      for (const it of cat().items) eq(it.aiSummary, null, 'AI 摘要为空');
     },
   },
 
   {
     id: 'A06',
-    title: '人工摘要与备注跨重启保留，替换 PDF 后提示复核',
+    title: '人工摘要与备注跨重启保留；替换 PDF 内容不算变化',
     async run(ctx) {
       const { dir, s } = sample(ctx);
       const e1 = await ctx.launch(dir);
@@ -386,22 +407,21 @@ export const scenarios = [
       eq(await page.inputValue(card + ' [data-testid="item-summary"]'), SUMMARY, '重开后摘要可读');
       eq(await page.inputValue(card + ' [data-testid="item-notes"]'), NOTES, '重开后备注可读');
 
-      // 替换为新版
+      // 替换为新版：只认名称和类型，不提示复核
       ctx.fx.writeFile(s.fileOf('stereo', '双目标定论文.pdf'), ctx.fx.makePdf(['Page 1: v2', 'Page 2: v2', 'Page 3: v2']));
       await page.click(T('refresh'));
-      await page.waitForSelector(card + ' [data-testid="chip-changed"]');
-      eq((await page.textContent(card + ' [data-testid="chip-changed"]')).trim(), '内容有变，需复核', '复核提示');
+      await sleep(400);
+      ok(!(await page.$(card + ' [data-testid="chip-changed"]')), '不再提示内容有变');
       eq(await page.inputValue(card + ' [data-testid="item-summary"]'), SUMMARY, '替换后摘要保留');
       eq(await page.inputValue(card + ' [data-testid="item-notes"]'), NOTES, '替换后备注保留');
+      eq(ctx.fx.readCatalog(dir, s.ids.stereo).items.length, 1, '条目仍在清单里');
+      eq((await page.textContent(T('filter-unregistered'))).trim(), '未登记 0', '替换内容不产生未登记条目');
       for (const it of ctx.fx.readCatalog(dir, s.ids.stereo).items) eq(it.aiSummary, null, 'AI 摘要为空');
       eq(
         e2.requests.filter((u) => /^https?:/i.test(u)),
         [],
         '没有调用任何外部生成服务',
       );
-
-      await page.click(card + ' [data-testid="item-ack"]');
-      await page.waitForSelector(card + ' [data-testid="chip-changed"]', { state: 'detached' });
     },
   },
 
@@ -756,10 +776,11 @@ export const scenarios = [
       const n = await waitCreated(page, dir, '临时主题');
       const folder = path.join(dir, n.folder);
 
-      // 从资源管理器放入论文
+      // 从资源管理器放入论文：只算未登记，不写清单
       ctx.fx.writeFile(path.join(folder, '后来放入的论文.pdf'), ctx.fx.makePdf(['late paper']));
       await page.click(T('refresh'));
-      await waitFor(() => ctx.fx.readCatalog(dir, n.id).items.length === 1, '论文被登记');
+      await waitFor(async () => (await page.textContent(T('filter-unregistered'))).trim() === '未登记 1', '论文出现在未登记');
+      eq(ctx.fx.readCatalog(dir, n.id).items.length, 0, '没有自动登记');
 
       // 在画布撤销创建
       await clickNode(page, n.id);
@@ -774,7 +795,9 @@ export const scenarios = [
       await page.waitForSelector(trashBlock(n.id));
       await page.click(trashBlock(n.id) + ' .block-main');
       eq(await topicTitle(page), '临时主题', '选中回收块根');
-      await page.click(T('item') + ' [data-testid="item-title"]');
+      await page.click(T('filter-unregistered'));
+      await page.waitForSelector('[data-testid="unregistered"][data-path="后来放入的论文.pdf"]');
+      await page.click('[data-testid="unregistered"][data-path="后来放入的论文.pdf"] [data-testid="unregistered-preview"]');
       await pdfReady(page);
     },
   },
@@ -900,9 +923,16 @@ export const scenarios = [
       await page.click(itemCard(paper.id) + ' [data-testid="item-title"]');
       await pdfReady(page);
 
-      // 将整块拖到 FF Stereo
+      // 将整块拖到 FF Stereo。指针从回收站穿过画布左边缘，路过边缘带不应让画布平移。
+      const viewBefore = await page.$eval('[data-canvas] g[transform]', (el) => el.getAttribute('transform'));
       const head = await page.locator(trashBlock(s.ids.stereo) + ' .block-main').boundingBox();
-      await drag(page, center(head), center(await nodeBox(page, s.ids.ff)), { expect: 'drop-child' });
+      await drag(page, center(head), center(await nodeBox(page, s.ids.ff)), {
+        expect: 'drop-child',
+        beforeUp: async () => {
+          const viewNow = await page.$eval('[data-canvas] g[transform]', (el) => el.getAttribute('transform'));
+          eq(viewNow, viewBefore, '拖动路过画布边缘时画布不应平移');
+        },
+      });
       await waitFor(() => fx.readNode(dirB, s.ids.stereo).placement.parentId === s.ids.ff, '父主题正确');
       eq(fx.readTrash(dirB).length, 0, '回收块退出列表');
 

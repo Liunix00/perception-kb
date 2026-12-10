@@ -15,6 +15,8 @@ export interface TopicItems {
   total: number;
   missingSummary: number;
   issues: number;
+  /** 目录里尚未登记的条目数。 */
+  unregistered: number;
 }
 
 export interface NodeIndex {
@@ -170,9 +172,14 @@ export function buildIndex(snapshot: Snapshot): NodeIndex {
       if (!itemOwner.has(it.id)) itemOwner.set(it.id, topicId);
       if (!it.humanSummary || !it.humanSummary.trim()) missingSummary++;
       const st = snapshot.itemStatus[it.id];
-      if (st && (!st.exists || st.changed)) issues++;
+      if (st && !st.exists) issues++;
     }
-    topicItems.set(topicId, { total: cat.items.length, missingSummary, issues });
+    topicItems.set(topicId, {
+      total: cat.items.length,
+      missingSummary,
+      issues,
+      unregistered: snapshot.unregistered[topicId]?.length ?? 0,
+    });
   }
 
   return { snapshot, byId, children, parent, branch, level, colorIndex, freeRoots, problemsByNode, descendants, topicItems, itemOwner };

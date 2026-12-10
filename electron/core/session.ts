@@ -18,7 +18,7 @@ import {
   planAddResources,
   planConvertToFolder,
   planMove,
-  planRegisterScanned,
+  planRegisterItem,
   planRelink,
   planRemoveItem,
   planRemoveLink,
@@ -32,6 +32,7 @@ import {
   type ItemPatch,
   type NodePatch,
   type Plan,
+  type RegisterItemInput,
 } from './plans';
 import { newOpId } from './ids';
 import {
@@ -111,7 +112,8 @@ export class Session extends EventEmitter {
 
   private watcher: FSWatcher | null = null;
   private debounce: NodeJS.Timeout | null = null;
-  private fpDirty = false;
+  /** 永久删除期间不响应外部变更：避免在正在清除的目录里补写清单。 */
+  private purging = false;
 
   get isOpen(): boolean {
     return this.lib !== null;
@@ -135,24 +137,14 @@ export class Session extends EventEmitter {
     this.lib = lib;
     this.journal = new Journal(lib.rootDir);
     this.recoveryNote = this.recoverPending();
-    this.loadFpCache();
-    const found = lib.scanAll({ register: true });
-    if (found.length) this.commit(planRegisterScanned(lib, found));
+    lib.scanAll();
     this.startWatching();
     this.emitChanged('open');
     return this.snapshot();
   }
 
   close(): void {
-    if (this.debounce) {
-      clearTimeout(this.debounce);
-      this.debounce = null;
-    }
-    if (this.watcher) {
-      void this.watcher.close();
-      this.watcher = null;
-    }
-    this.saveFpCache();
+    void this.stopWatching();
     this.lib = null;
     this.journal = null;
     this.recoveryNote = null;
@@ -209,7 +201,6 @@ export class Session extends EventEmitter {
     else journal.push(entry);
     lib.applyWrites(entry.writes);
     lib.scanPaths([...entry.created, ...entry.createdDirs]);
-    this.fpDirty = true;
     this.emitChanged(plan.type);
     return plan.result;
   }
@@ -352,7 +343,6 @@ export class Session extends EventEmitter {
     journal.moveTop('undo', entry);
     lib.applyWrites(entry.writes, 'backward');
     lib.scanPaths([...entry.created, ...entry.createdDirs]);
-    this.fpDirty = true;
     this.emitChanged('undo');
     return { applied: true, label: entry.label, skipped, nodeId: entry.nodes[0] };
   }
@@ -386,7 +376,6 @@ export class Session extends EventEmitter {
     journal.moveTop('redo', entry);
     lib.applyWrites(entry.writes);
     lib.scanPaths([...entry.created, ...entry.createdDirs]);
-    this.fpDirty = true;
     this.emitChanged('redo');
     return { applied: true, label: entry.label, skipped, nodeId: entry.nodes[0] };
   }
@@ -527,6 +516,11 @@ export class Session extends EventEmitter {
     return this.commit(planRemoveItem(this.requireLib(), topicId, itemId));
   }
 
+  /** 确认登记：把主题目录里的一条未登记条目写进清单，必须带人工摘要。 */
+  registerItem(topicId: string, input: RegisterItemInput): unknown {
+    return this.commit(planRegisterItem(this.requireLib(), topicId, input));
+  }
+
   addReference(topicId: string, targetItemId: string): unknown {
     return this.commit(planAddReference(this.requireLib(), topicId, targetItemId));
   }
@@ -642,22 +636,32 @@ export class Session extends EventEmitter {
   }
 
   /** 永久删除一个回收块。不可撤销；依赖已清除内容的旧撤销记录同时失效。 */
-  purge(trashId: string): { removedNodes: number; removedFolders: number } {
+  async purge(trashId: string): Promise<{ removedNodes: number; removedFolders: number }> {
     const lib = this.requireLib();
     const journal = this.journal as Journal;
     const preview = this.purgePreview(trashId);
     if (preview.blocked) throw new OpError('仍有资料被其他主题引用，请先转交资料归属或解除引用');
 
+    // 目录正被监测器占用时删不掉：先停掉监测并等句柄释放，清除完再恢复。
+    await this.stopWatching();
     const failed: string[] = [];
-    for (const folder of preview.folders) {
-      if (!folder.startsWith(TOPICS_DIR + '/')) continue;
-      const abs = lib.abs(folder);
-      if (!exists(abs)) continue;
-      try {
-        fs.rmSync(abs, { recursive: true, force: true });
-      } catch (err) {
-        failed.push(folder + '（' + (err as Error).message + '）');
+    this.purging = true;
+    try {
+      for (const folder of preview.folders) {
+        if (!folder.startsWith(TOPICS_DIR + '/')) continue;
+        const abs = lib.abs(folder);
+        if (!exists(abs)) continue;
+        try {
+          // Windows 上刚被别的进程打开过的文件会进入“删除挂起”，目录项要等句柄释放才消失，
+          // 这时删目录会报 ENOTEMPTY 或 EPERM。重试几次，等句柄释放后再删。
+          fs.rmSync(abs, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 });
+        } catch (err) {
+          failed.push(folder + '（' + (err as Error).message + '）');
+        }
       }
+    } finally {
+      this.purging = false;
+      if (this.lib) this.startWatching();
     }
     if (failed.length) {
       lib.reloadFromDisk();
@@ -691,7 +695,7 @@ export class Session extends EventEmitter {
     }
 
     lib.load();
-    lib.scanAll({ register: false });
+    lib.scanAll();
     journal.invalidate((entry) => {
       const touches = (p: string) => {
         for (const q of purgedPaths) {
@@ -704,7 +708,6 @@ export class Session extends EventEmitter {
       if (entry.copies.some((c) => touches(c.dest))) return '涉及的文件已被永久删除';
       return null;
     });
-    this.fpDirty = true;
     this.emitChanged('purge');
     return { removedNodes: preview.topicCount, removedFolders: preview.folderCount };
   }
@@ -727,9 +730,7 @@ export class Session extends EventEmitter {
   }
 
   private afterRepair(): void {
-    const lib = this.requireLib();
-    const found = lib.scanAll({ register: true });
-    if (found.length) this.commit(planRegisterScanned(lib, found));
+    this.requireLib().scanAll();
     this.emitChanged('repair');
   }
 
@@ -769,6 +770,17 @@ export class Session extends EventEmitter {
 
   // ---------- 文件监测 ----------
 
+  /** 停掉文件监测并等句柄释放：目录被监测器占用时删不掉。 */
+  private async stopWatching(): Promise<void> {
+    if (this.debounce) {
+      clearTimeout(this.debounce);
+      this.debounce = null;
+    }
+    const watcher = this.watcher;
+    this.watcher = null;
+    if (watcher) await watcher.close();
+  }
+
   private startWatching(): void {
     const lib = this.requireLib();
     const root = lib.rootDir;
@@ -781,7 +793,8 @@ export class Session extends EventEmitter {
       [path.join(root, MAP_FILE), path.join(root, NODES_DIR), path.join(root, TRASH_DIR), path.join(root, TOPICS_DIR)],
       {
         ignoreInitial: true,
-        depth: 2,
+        // 只看主题目录这一层：只认条目名称，文件夹内部的变化不监控。
+        depth: 1,
         ignored,
         awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
       },
@@ -795,6 +808,7 @@ export class Session extends EventEmitter {
   }
 
   private scheduleReload(): void {
+    if (this.purging) return;
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = setTimeout(() => {
       this.debounce = null;
@@ -804,12 +818,11 @@ export class Session extends EventEmitter {
 
   private onExternalChange(force: boolean): void {
     const lib = this.lib;
-    if (!lib) return;
+    if (!lib || this.purging) return;
     try {
+      // 扫描只读：重新读取磁盘并刷新“未登记”清单，不写任何文件。
       const changed = lib.reloadFromDisk();
-      const found = lib.scanAll({ register: true });
-      if (found.length) this.commit(planRegisterScanned(lib, found));
-      if (changed || found.length || force) this.emitChanged('external');
+      if (changed || force) this.emitChanged('external');
     } catch (err) {
       this.emit('error', err);
     }
@@ -819,33 +832,6 @@ export class Session extends EventEmitter {
     this.emit('changed', { reason });
   }
 
-  // ---------- 指纹缓存 ----------
-
-  private loadFpCache(): void {
-    const lib = this.lib;
-    if (!lib) return;
-    const text = readText(path.join(lib.rootDir, LOCAL_DIR, 'fpcache.json'));
-    if (text === null) return;
-    try {
-      const data = JSON.parse(text) as Record<string, { size: number; mtimeMs: number; fp: string }>;
-      for (const [key, value] of Object.entries(data)) {
-        if (value && typeof value.fp === 'string') lib.fpCache.set(key, value);
-      }
-    } catch {
-      /* 缓存可重建 */
-    }
-  }
-
-  saveFpCache(): void {
-    const lib = this.lib;
-    if (!lib || !this.fpDirty) return;
-    try {
-      writeJsonAtomic(path.join(lib.rootDir, LOCAL_DIR, 'fpcache.json'), Object.fromEntries(lib.fpCache));
-      this.fpDirty = false;
-    } catch {
-      /* 缓存写入失败不影响数据 */
-    }
-  }
 }
 
 /** 主题目录里除清单和临时文件之外是否还有内容。 */

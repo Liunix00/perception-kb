@@ -20,6 +20,7 @@ export type {
   ResourceSource,
   Snapshot,
   TrashManifest,
+  UnregisteredEntry,
 } from '../electron/core/types';
 export { LINK_LABELS, LINK_TYPES } from '../electron/core/types';
 
@@ -77,11 +78,26 @@ export interface TreeEntry {
 }
 
 export interface AddResourcesResult {
-  added: ResourceItem[];
+  /** 复制进主题目录的条目名（尚未登记）。 */
+  added: string[];
   conflicts: { source: string; target: string }[];
   skippedHeavy: string[];
   skippedLinks: number;
   errors: string[];
+  /** 已经在主题目录里的条目名。 */
+  skippedExisting: string[];
+}
+
+/** 确认登记一条未登记条目时要写的内容。 */
+export interface RegisterItemInput {
+  path: string;
+  humanSummary: string;
+  title?: string;
+  notes?: string | null;
+  source?: ResourceSource | null;
+  kind?: 'file' | 'project' | 'folder';
+  entryPoint?: string | null;
+  project?: ProjectRoles | null;
 }
 
 export interface NodePatch {
@@ -102,7 +118,6 @@ export interface ItemPatch {
   entryPoint?: string | null;
   project?: ProjectRoles | null;
   kind?: 'file' | 'project' | 'folder';
-  acknowledge?: boolean;
 }
 
 /** 本机视图状态（存在库的 .local/view.json，不随 Git 交接）。 */

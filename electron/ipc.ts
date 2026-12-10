@@ -148,6 +148,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('kb:addResources', (topicId: string, input) => session.addResources(topicId, input));
   handle('kb:updateItem', (topicId: string, itemId: string, patch) => session.updateItem(topicId, itemId, patch));
   handle('kb:removeItem', (topicId: string, itemId: string) => session.removeItem(topicId, itemId));
+  handle('kb:registerItem', (topicId: string, input) => session.registerItem(topicId, input));
   handle('kb:addReference', (topicId: string, targetItemId: string) => session.addReference(topicId, targetItemId));
   handle('kb:addExternal', (topicId: string, input) => session.addExternal(topicId, input));
   handle('kb:relink', (topicId: string, itemId: string, candidateRel: string) => session.relink(topicId, itemId, candidateRel));

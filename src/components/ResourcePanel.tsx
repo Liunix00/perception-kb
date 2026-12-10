@@ -4,7 +4,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { errMsg, isComposing, kb } from '../api';
 import { useKb } from '../store';
-import { LINK_LABELS, type CatalogDoc, type ItemStatus, type NodeRecord, type ResourceItem, type ResourceSource, type TreeEntry } from '../types';
+import { LINK_LABELS, type CatalogDoc, type ItemStatus, type NodeRecord, type ResourceItem, type ResourceSource, type TreeEntry, type UnregisteredEntry } from '../types';
 import { EditableLine, EditableText, formatBytes } from './Common';
 import { Icon, iconForFile } from './icons';
 import { Preview } from './Preview';
@@ -225,10 +225,11 @@ function ItemsSection({ node, catalog }: { node: NodeRecord; catalog: CatalogDoc
   const isTodo = (it: ResourceItem): boolean => !it.humanSummary || !it.humanSummary.trim();
   const isIssue = (it: ResourceItem): boolean => {
     const st = statusOf(it.id);
-    return !!st && (!st.exists || st.changed);
+    return !!st && !st.exists;
   };
   const todo = items.filter(isTodo).length;
   const issues = items.filter(isIssue).length;
+  const unregistered = snapshot.unregistered[node.id] ?? [];
   const visible = items.filter((it) => (filter === 'todo' ? isTodo(it) : filter === 'issues' ? isIssue(it) : true));
 
   const pickFiles = async (): Promise<void> => {
@@ -239,10 +240,10 @@ function ItemsSection({ node, catalog }: { node: NodeRecord; catalog: CatalogDoc
       s.toast('error', errMsg(e));
     }
   };
-  const pickProject = async (): Promise<void> => {
+  const pickFolder = async (): Promise<void> => {
     try {
-      const dir = (await kb.pickFolder('选择要作为项目导入的文件夹')) as string | null;
-      if (dir) await s.addFiles(node.id, [dir], true);
+      const dir = (await kb.pickFolder('选择要复制进主题目录的文件夹')) as string | null;
+      if (dir) await s.addFiles(node.id, [dir]);
     } catch (e) {
       s.toast('error', errMsg(e));
     }
@@ -254,8 +255,8 @@ function ItemsSection({ node, catalog }: { node: NodeRecord; catalog: CatalogDoc
         <button className="primary small" onClick={() => void pickFiles()} data-testid="add-files">
           <Icon name="plus" /> 添加资料
         </button>
-        <button className="small" onClick={() => void pickProject()} data-testid="add-project" title="把一个文件夹整体导入为一项项目">
-          <Icon name="project" /> 作为项目添加
+        <button className="small" onClick={() => void pickFolder()} data-testid="add-folder" title="把一个文件夹整体复制进主题目录，按一个对象登记">
+          <Icon name="folder" /> 添加文件夹
         </button>
         <button className="small" onClick={() => s.setDialog({ kind: 'external', topicId: node.id })} data-testid="add-external">
           <Icon name="external" /> 外部资源
@@ -278,7 +279,10 @@ function ItemsSection({ node, catalog }: { node: NodeRecord; catalog: CatalogDoc
       </div>
       <div className="items-filter">
         <button className={filter === 'all' ? 'active' : undefined} onClick={() => s.setItemFilter('all')} data-testid="filter-all">
-          全部 {items.length}
+          附件 {items.length}
+        </button>
+        <button className={filter === 'unregistered' ? 'active' : undefined} onClick={() => s.setItemFilter('unregistered')} data-testid="filter-unregistered">
+          未登记 {unregistered.length}
         </button>
         <button className={filter === 'todo' ? 'active' : undefined} onClick={() => s.setItemFilter('todo')} data-testid="filter-todo">
           待写摘要 {todo}
@@ -287,11 +291,28 @@ function ItemsSection({ node, catalog }: { node: NodeRecord; catalog: CatalogDoc
           需处理 {issues}
         </button>
       </div>
-      {items.length === 0 ? (
+      {filter === 'unregistered' ? (
+        unregistered.length === 0 ? (
+          <p className="empty" data-testid="no-unregistered">
+            主题目录里没有未登记的条目
+          </p>
+        ) : (
+          <ul className="item-list">
+            {unregistered.map((e) => (
+              <UnregisteredCard key={e.path} topicId={node.id} entry={e} />
+            ))}
+          </ul>
+        )
+      ) : items.length === 0 ? (
         <div className="empty-state" data-testid="no-items">
           <Icon name="folderOpen" size={26} />
           <p>暂无资料</p>
           <p className="muted">把文件拖到这里，或点“添加资料”。</p>
+          {unregistered.length > 0 && (
+            <button onClick={() => s.setItemFilter('unregistered')} data-testid="goto-unregistered">
+              目录里有 {unregistered.length} 项未登记
+            </button>
+          )}
         </div>
       ) : visible.length === 0 ? (
         <p className="empty">没有符合筛选条件的资料</p>
@@ -303,6 +324,144 @@ function ItemsSection({ node, catalog }: { node: NodeRecord; catalog: CatalogDoc
         </ul>
       )}
     </section>
+  );
+}
+
+/** 未登记条目里正在写的草稿：切换标签或主题时不必重写。 */
+const unregisteredDrafts = new Map<string, { summary: string; notes: string; kind: 'file' | 'project' | 'folder' }>();
+
+function draftKey(topicId: string, itemPath: string): string {
+  return topicId + '\u0000' + itemPath;
+}
+
+/** 未登记条目：先写人工摘要，再确认登记。登记前不写清单。 */
+function UnregisteredCard({ topicId, entry }: { topicId: string; entry: UnregisteredEntry }) {
+  const preview = useKb((s) => s.preview);
+  const key = draftKey(topicId, entry.path);
+  const saved = unregisteredDrafts.get(key);
+  const [summary, setSummary] = useState(saved?.summary ?? '');
+  const [notes, setNotes] = useState(saved?.notes ?? '');
+  const [kind, setKind] = useState<'file' | 'project' | 'folder'>(saved?.kind ?? entry.kind);
+  const [busy, setBusy] = useState(false);
+  const s = useKb.getState();
+
+  const remember = (next: Partial<{ summary: string; notes: string; kind: 'file' | 'project' | 'folder' }>): void => {
+    const cur = unregisteredDrafts.get(key) ?? { summary, notes, kind };
+    unregisteredDrafts.set(key, { ...cur, ...next });
+  };
+
+  const isPreviewing = !!preview && preview.topicId === topicId && preview.abs === entry.resolvedPath;
+  const canRegister = summary.trim().length > 0 && !busy;
+
+  const register = async (): Promise<void> => {
+    if (!canRegister) return;
+    setBusy(true);
+    try {
+      await s.registerItem(topicId, {
+        path: entry.path,
+        humanSummary: summary,
+        notes: notes.trim() || null,
+        kind: entry.isDirectory ? kind : undefined,
+      });
+      unregisteredDrafts.delete(key);
+    } catch {
+      /* 失败原因已由 store 提示，草稿保留 */
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <li className={'item unregistered' + (isPreviewing ? ' active' : '')} data-testid="unregistered" data-path={entry.path} data-kind={entry.kind}>
+      <div className="item-head">
+        <Icon name={entry.kind === 'project' ? 'project' : entry.kind === 'folder' ? 'folder' : iconForFile(entry.path)} size={18} />
+        <span className="item-title" data-testid="unregistered-title" title={entry.path}>
+          {entry.title}
+        </span>
+        <div className="item-actions">
+          {!entry.isDirectory && (
+            <button className="icon-btn" title="预览" onClick={() => void s.openPathPreview(topicId, entry.path, entry.resolvedPath)} data-testid="unregistered-preview">
+              <Icon name="eye" />
+            </button>
+          )}
+          <button className="icon-btn" title="用系统默认程序打开" onClick={() => void kb.openPath(entry.resolvedPath).catch((e) => s.toast('error', errMsg(e)))} data-testid="unregistered-open">
+            <Icon name="external" />
+          </button>
+          <button className="icon-btn" title="在文件管理器中显示" onClick={() => void kb.reveal(entry.resolvedPath).catch((e) => s.toast('error', errMsg(e)))} data-testid="unregistered-reveal">
+            <Icon name="folderOpen" />
+          </button>
+        </div>
+      </div>
+      <div className="item-path">
+        <code>{entry.path}</code>
+        {!entry.isDirectory && entry.size !== undefined && <span className="muted">{formatBytes(entry.size)}</span>}
+      </div>
+      <div className="item-chips">
+        <span className="chip warn" data-testid="chip-unregistered">
+          未登记
+        </span>
+        {entry.isDirectory && <span className="chip">文件夹按一个对象登记</span>}
+      </div>
+      <label className="field-label">人工摘要（写完才能确认登记）</label>
+      <textarea
+        className="editable"
+        rows={3}
+        value={summary}
+        placeholder="讲的是什么、对学习有什么用"
+        aria-label="人工摘要"
+        data-testid="unregistered-summary"
+        onChange={(e) => {
+          setSummary(e.currentTarget.value);
+          remember({ summary: e.currentTarget.value });
+        }}
+        onKeyDown={(e) => {
+          if (isComposing(e.nativeEvent)) return;
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            void register();
+          }
+        }}
+      />
+      <label className="field-label">备注（可选）</label>
+      <textarea
+        className="editable"
+        rows={2}
+        value={notes}
+        placeholder="踩坑经验、面试追问、复习提醒"
+        aria-label="备注"
+        data-testid="unregistered-notes"
+        onChange={(e) => {
+          setNotes(e.currentTarget.value);
+          remember({ notes: e.currentTarget.value });
+        }}
+      />
+      <div className="item-register">
+        {entry.isDirectory && (
+          <label className="muted">
+            登记为{' '}
+            <select
+              className="role-select"
+              value={kind === 'project' ? 'project' : 'folder'}
+              aria-label="目录的登记方式"
+              data-testid="unregistered-kind"
+              onChange={(e) => {
+                const v = e.currentTarget.value === 'project' ? 'project' : 'folder';
+                setKind(v);
+                remember({ kind: v });
+              }}
+            >
+              <option value="folder">普通目录</option>
+              <option value="project">项目</option>
+            </select>
+          </label>
+        )}
+        <span className="grow" />
+        <button className="primary small" disabled={!canRegister} onClick={() => void register()} data-testid="unregistered-register">
+          确认登记
+        </button>
+      </div>
+      {!summary.trim() && <p className="muted">先写人工摘要，再确认登记。</p>}
+    </li>
   );
 }
 
@@ -325,7 +484,6 @@ function ItemCard({ topicId, item, status }: { topicId: string; item: ResourceIt
 
   const isPreviewing = preview?.itemId === item.id && preview.topicId === topicId;
   const missing = !!status && !status.exists;
-  const changed = !!status && status.changed;
   const hasSummary = !!item.humanSummary && item.humanSummary.trim().length > 0;
   const isUrl = item.kind === 'external' && /^https?:\/\//i.test(item.path);
   const origin = item.kind === 'reference' && status?.origin ? index?.byId.get(status.origin.topicId) : undefined;
@@ -402,11 +560,6 @@ function ItemCard({ topicId, item, status }: { topicId: string; item: ResourceIt
             {item.kind === 'external' ? '库外文件不存在' : '需要重新定位'}
           </span>
         )}
-        {changed && (
-          <span className="chip warn" data-testid="chip-changed">
-            内容有变，需复核
-          </span>
-        )}
         {hasSummary ? (
           <span className="chip ok" data-testid="chip-summarized">
             已整理
@@ -457,14 +610,6 @@ function ItemCard({ topicId, item, status }: { topicId: string; item: ResourceIt
             ariaLabel="库外路径"
             testId="external-path-edit"
           />
-        </div>
-      )}
-      {changed && (
-        <div className="item-fix">
-          <button onClick={() => void s.updateItem(topicId, item.id, { acknowledge: true })} data-testid="item-ack">
-            确认复核
-          </button>
-          <span className="muted">摘要和备注保持不变。</span>
         </div>
       )}
 

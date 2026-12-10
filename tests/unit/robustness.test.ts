@@ -24,6 +24,15 @@ function addFolderTopic(session: Session, title: string, parentTitle = 'Calibrat
   return (session.addNode({ parentId: parent.id, title, storageType: 'folder' }) as any).node;
 }
 
+/** 写完人工摘要后确认登记。 */
+function register(session: Session, topicId: string, name: string, summary = '人工摘要'): void {
+  session.registerItem(topicId, { path: name, humanSummary: summary });
+}
+
+function unregisteredNames(session: Session, topicId: string): string[] {
+  return (session.lib!.unregistered.get(topicId) ?? []).map((e) => e.path).sort();
+}
+
 async function waitFor(cond: () => boolean, timeoutMs: number): Promise<boolean> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -85,6 +94,7 @@ test('A15 主题目录被外部改名：按 ID 重新定位', () => {
   const folder = folderOf(session, dir, topic.id);
   put(path.join(folder, '标定论文.pdf'), 'pdf');
   session.refresh();
+  register(session, topic.id, '标定论文.pdf');
   session.close();
   fs.renameSync(folder, path.join(dir, 'topics', topic.id + '__Zhang'));
 
@@ -118,7 +128,9 @@ test('A15 两个目录带相同 ID：列出候选，人工选择', () => {
   s2.resolveFolder(topic.id, 'topics/' + topic.id + '__B');
   assert.equal(s2.lib!.nodes.get(topic.id)!.folder, 'topics/' + topic.id + '__B');
   assert.equal(s2.lib!.blocked.has(topic.id), false);
-  assert.deepEqual(s2.lib!.catalogs.get(topic.id)!.items.map((i) => i.path), ['另一份.pdf']);
+  // 新目录里没有清单：条目为空，目录里的文件只算“未登记”
+  assert.deepEqual(s2.lib!.catalogs.get(topic.id)!.items, []);
+  assert.deepEqual(unregisteredNames(s2, topic.id), ['另一份.pdf']);
   s2.updateNode(topic.id, { note: 'x' });
   assert.equal(s2.lib!.nodes.get(topic.id)!.note, 'x');
 });
@@ -197,6 +209,7 @@ test('A16 Git 交接：甲回收并推送，乙拉取后取回并只撤销自己
   const paperPath = path.join(folderOf(session, dir, z.id), '标定论文.pdf');
   put(paperPath, 'pdf');
   session.refresh();
+  register(session, z.id, '标定论文.pdf');
   session.trash(z.id);
   session.close();
   git(['init', '-b', 'main'], dir);
@@ -235,8 +248,9 @@ test('A18 整库复制到别处后仍可读取；缺失的外部依赖有提示'
   const topic = addFolderTopic(session, '张正友标定');
   put(path.join(folderOf(session, dir, topic.id), '标定论文.pdf'), 'pdf');
   session.refresh();
-  const item = lib.catalogs.get(topic.id)!.items[0];
-  session.updateItem(topic.id, item.id, { humanSummary: '人工摘要' });
+  const res = session.registerItem(topic.id, { path: '标定论文.pdf', humanSummary: '人工摘要' }) as { itemId: string };
+  const item = lib.catalogs.get(topic.id)!.items.find((i) => i.id === res.itemId)!;
+  session.updateItem(topic.id, item.id, { notes: '备注' });
   const gone = path.join(dir, '..', 'outside-' + process.pid + '.pdf');
   put(gone, 'x');
   session.addExternal(topic.id, { path: gone, title: '库外论文' });
@@ -262,11 +276,13 @@ test('A18 整库复制到别处后仍可读取；缺失的外部依赖有提示'
   assert.deepEqual(lib2.problems.filter((p) => p.severity === 'error'), []);
 });
 
-test('库打开期间监测外部新增文件并自动登记', async () => {
+test('库打开期间监测外部新增文件：出现在“未登记”，不自动登记', async () => {
   const { session, dir } = newLibrary();
   const topic = addFolderTopic(session, '张正友标定');
-  put(path.join(folderOf(session, dir, topic.id), '新论文.pdf'), 'pdf');
-  const ok = await waitFor(() => session.lib!.catalogs.get(topic.id)!.items.length === 1, 10000);
+  const folder = folderOf(session, dir, topic.id);
+  put(path.join(folder, '新论文.pdf'), 'pdf');
+  const ok = await waitFor(() => unregisteredNames(session, topic.id).includes('新论文.pdf'), 10000);
   assert.equal(ok, true);
-  assert.equal(session.lib!.catalogs.get(topic.id)!.items[0].path, '新论文.pdf');
+  assert.equal(session.lib!.catalogs.get(topic.id)!.items.length, 0);
+  assert.equal(readJson(path.join(folder, 'catalog.json')).items.length, 0);
 });

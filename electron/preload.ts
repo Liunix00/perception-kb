@@ -37,6 +37,7 @@ const api = {
   addResources: (topicId: string, input: unknown) => invoke('kb:addResources', topicId, input),
   updateItem: (topicId: string, itemId: string, patch: unknown) => invoke('kb:updateItem', topicId, itemId, patch),
   removeItem: (topicId: string, itemId: string) => invoke('kb:removeItem', topicId, itemId),
+  registerItem: (topicId: string, input: unknown) => invoke('kb:registerItem', topicId, input),
   addReference: (topicId: string, targetItemId: string) => invoke('kb:addReference', topicId, targetItemId),
   addExternal: (topicId: string, input: unknown) => invoke('kb:addExternal', topicId, input),
   relink: (topicId: string, itemId: string, candidateRel: string) => invoke('kb:relink', topicId, itemId, candidateRel),
