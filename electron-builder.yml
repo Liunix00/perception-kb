@@ -1,0 +1,70 @@
+# electron-builder 打包配置。产物输出到 release/。
+#
+# 命令（见 package.json）：
+#   npm run dist:mac   macOS：arm64 与 x64 各一个 dmg
+#   npm run dist:win   Windows：x64 的安装程序（nsis）与免安装版（portable）
+#   npm run dist       两个平台一起打
+#
+# 说明：
+# - 主进程与界面都已打包进 dist/，运行时不依赖 node_modules，所以 files 只收 dist 与 package.json。
+# - 未配置签名证书时，macOS 上由 electron-builder 做临时（ad-hoc）签名，可在本机直接运行；
+#   对外分发需要在构建时提供 CSC_LINK / CSC_NAME，并开启公证（notarize）。
+# - Windows 目标可以在 macOS/Linux 上构建（electron-builder 用纯 JS 的 resedit 改写 exe 资源，不需要 wine），
+#   但产物没有在真实 Windows 上做过运行验证。
+
+appId: dev.perceptionkb.app
+productName: PerceptionKB
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - '!**/*.map'
+  # electron-builder 默认会把 package.json 里的运行时依赖整包打进去；这里运行时不依赖 node_modules，
+  # 全部排除（否则 pdfjs-dist 带来的 @napi-rs/canvas 原生模块也会被塞进包里）。
+  - '!node_modules/**/*'
+  - package.json
+
+asar: true
+afterPack: scripts/after-pack.cjs
+# 运行时不带 node_modules，也没有原生模块，不需要在打包前重建依赖。
+npmRebuild: false
+artifactName: ${productName}-${version}-${arch}.${ext}
+
+mac:
+  category: public.app-category.education
+  icon: build/icon.icns
+  darkModeSupport: true
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+# 安装程序与免安装版都是 .exe，文件名里分别加后缀，避免互相覆盖。
+nsis:
+  artifactName: ${productName}-${version}-${arch}-setup.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: 感知知识库
+  installerLanguages:
+    - zh_CN
+    - en_US
+  language: '2052'
+
+portable:
+  artifactName: ${productName}-${version}-${arch}-portable.${ext}

@@ -1,0 +1,9 @@
+# 源码统一用 LF，避免在 Windows 上检出后出现 CRLF。
+* text=auto eol=lf
+
+# 二进制产物
+*.png binary
+*.ico binary
+*.icns binary
+*.exe binary
+*.dmg binary
