@@ -17,9 +17,9 @@
     "test": "node scripts/run-tests.mjs",
     "test:e2e": "node scripts/build.mjs && node tests/e2e/run.mjs",
     "icons": "electron scripts/make-icons.mjs",
-    "dist:mac": "node scripts/build.mjs && electron-builder --mac --publish never",
-    "dist:win": "node scripts/build.mjs && electron-builder --win --publish never",
-    "dist": "node scripts/build.mjs && electron-builder --mac --win --publish never"
+    "dist:mac": "node scripts/pack.mjs mac",
+    "dist:win": "node scripts/pack.mjs win",
+    "dist": "node scripts/pack.mjs"
   },
   "dependencies": {
     "ajv": "^8.17.1",

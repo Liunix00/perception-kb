@@ -4,6 +4,7 @@
 // 产物已随仓库提交，平时不需要重新生成；改图标时改 build/icon.svg 再跑一次。
 // icns 需要 macOS 自带的 iconutil；在其他平台上只生成 png 与 ico。
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -133,6 +134,9 @@ async function main() {
 
   fs.writeFileSync(path.join(BUILD, 'icon.png'), Buffer.from(rendered[1024].png, 'base64'));
   fs.writeFileSync(path.join(BUILD, 'icon.ico'), buildIco(rendered));
+  // 记录源文件指纹：打包脚本据此判断 icon.svg 是否改过、要不要重新生成图标。
+  const sha = crypto.createHash('sha256').update(fs.readFileSync(SVG_PATH)).digest('hex');
+  fs.writeFileSync(path.join(BUILD, 'icon.svg.sha256'), sha + '  icon.svg\n');
   console.log('已生成 build/icon.png、build/icon.ico');
 
   if (process.platform === 'darwin') {

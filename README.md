@@ -30,7 +30,7 @@ AI 摘要与多人实时合写留待后续版本。
 | `npm test` | 单元测试 |
 | `npm run test:e2e` | 构建后跑端到端验收 A01–A18 |
 | `npm run icons` | 由 `build/icon.svg` 重新生成应用图标 |
-| `npm run dist:mac` / `dist:win` / `dist` | 打包（见下） |
+| `npm run dist:mac` / `dist:win` / `dist` | 一键打包（见下） |
 
 ## 测试
 
@@ -45,12 +45,21 @@ AI 摘要与多人实时合写留待后续版本。
 
 ## 打包
 
-配置在 `electron-builder.yml`，产物在 `release/`（不入库）。
+配置在 `electron-builder.yml`，产物在 `release/`（不入库）。打包由 `scripts/pack.mjs` 一步完成：`build/icon.svg` 有改动就重新生成图标 → 构建 `dist/` → electron-builder → 列出产物。
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
 | macOS | `PerceptionKB-<版本>-arm64.dmg`、`PerceptionKB-<版本>-x64.dmg` | Apple Silicon 与 Intel 各一个 |
 | Windows | `PerceptionKB-<版本>-x64-setup.exe`（安装程序）、`PerceptionKB-<版本>-x64-portable.exe`（免安装） | x64 |
+
+| 命令 | 作用 |
+| --- | --- |
+| `npm run dist` | 两个平台 |
+| `npm run dist:mac` | 只打 macOS |
+| `npm run dist:win` | 只打 Windows |
+| `./pack.sh [mac\|win] [--clean]` | 同上（macOS / Linux）。本机没有全局 Node 时自动用项目自带的便携 Node |
+
+加 `--clean` 会在打包前清空 `release/`。版本号在 `package.json` 的 `version`。两个平台分两次 electron-builder 依次进行（macOS → Windows），长步骤每 5 分钟提示一次进度；只改了界面或主进程代码时不需要别的操作，脚本会先重新构建 `dist/`。
 
 - 运行时不依赖 `node_modules`：主进程与界面都已打包进 `dist/`，包里只有 `dist/` 与 `package.json`。
 - **签名**：没有配置证书时，macOS 上由 `scripts/after-pack.cjs` 做临时（ad-hoc）签名，可在本机直接运行；Windows 产物未签名，SmartScreen 可能提示未知发布者。对外分发需要在构建时提供证书（`CSC_LINK` / `CSC_NAME`），并把 `package.json` 里的 `author` 改成实际作者或组织（目前填的是项目名）。
@@ -87,9 +96,9 @@ AI 摘要与多人实时合写留待后续版本。
 | `electron/core/` | 知识库引擎：读写、目录核对、资料清单、回收站、撤销、日志 |
 | `electron/` | 主进程、IPC、预览协议、最近打开的库 |
 | `src/` | 界面：导图画布、拖动、资料面板、回收站、搜索、体检、对话框 |
-| `scripts/` | 构建、开发、测试、图标生成、打包钩子 |
+| `scripts/` | 构建、开发、测试、图标生成、一键打包、打包钩子 |
 | `tests/` | 单元测试与端到端验收 |
-| `build/` | 图标源文件 `icon.svg` 与生成的 `icon.png`、`icon.icns`、`icon.ico` |
+| `build/` | 图标源文件 `icon.svg`、它的指纹 `icon.svg.sha256`，以及生成的 `icon.png`、`icon.icns`、`icon.ico` |
 
 ## 许可
 
